@@ -314,6 +314,7 @@ class Game {
     };
     window.addEventListener('pointerdown', unlock);
     window.addEventListener('keydown', unlock);
+    this.input.onPadButton = unlock;
 
     this.screens.addEventListener('click', (ev) => {
       const el = (ev.target as HTMLElement).closest<HTMLElement>('[data-action]');
@@ -1032,9 +1033,20 @@ class Game {
   }
 
   private helpHtml(): string {
-    return this.input.isTouch
-      ? `<div class="help">LEFT THUMB: MOVE · DOUBLE-TAP + PUSH: EVADE · FIRE: SHOOT · WHIP: HARD-LIGHT LASH · SMALL BUTTON: ORDNANCE · II: PAUSE</div>`
-      : `<div class="help">WASD / ARROWS: MOVE · SPACE / LMB: FIRE · Q / F / MMB: WHIP · E / RMB: ORDNANCE · SHIFT + DIRECTION: EVADE · ESC / P: PAUSE<br/>GAMEPAD: LEFT STICK · RT / A FIRE · B / LT WHIP · RB / X ORDNANCE · LB EVADE · START PAUSE</div>`;
+    // Face buttons are drawn as a diamond with the relevant one filled, since
+    // their letters differ between controller makes.
+    const face = (pos: 'top' | 'right' | 'bottom' | 'left') => {
+      const dots = { top: [7, 2.5], right: [11.5, 7], bottom: [7, 11.5], left: [2.5, 7] } as const;
+      const circles = (Object.keys(dots) as (keyof typeof dots)[])
+        .map((k) => `<circle cx="${dots[k][0]}" cy="${dots[k][1]}" r="2" ${k === pos ? 'fill="currentColor"' : 'fill="none" stroke="currentColor" stroke-width="0.9"'}/>`)
+        .join('');
+      return `<svg class="face" viewBox="0 0 14 14" role="img" aria-label="${pos} face button">${circles}</svg>`;
+    };
+    const pad = `<div class="help help-pad">CONTROLLER: LEFT STICK / D-PAD MOVE · RT / ${face('bottom')} FIRE · LT / ${face('right')} / ${face('top')} WHIP · RB / ${face('left')} ORDNANCE · LB EVADE · MENU PAUSE<br/>MENUS: ${face('bottom')} SELECT · ${face('right')} BACK</div>`;
+    const own = this.input.isTouch
+      ? `<div class="help help-touch">LEFT THUMB: MOVE · DOUBLE-TAP + PUSH: EVADE · FIRE: SHOOT · WHIP: HARD-LIGHT LASH · SMALL BUTTON: ORDNANCE · II: PAUSE</div>`
+      : `<div class="help help-keys">WASD / ARROWS: MOVE · SPACE / LMB: FIRE · Q / F / MMB: WHIP · E / RMB: ORDNANCE · SHIFT + DIRECTION: EVADE · ESC / P: PAUSE</div>`;
+    return own + pad;
   }
 
   private applySettings(): void {

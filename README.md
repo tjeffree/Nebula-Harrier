@@ -22,11 +22,14 @@ Pushing to `master` runs `.github/workflows/deploy.yml`, which builds the game a
 | Action | Keyboard / Mouse | Touch | Gamepad |
 | --- | --- | --- | --- |
 | Move | WASD / Arrows | Left-half floating stick | Left stick / D-pad |
-| Fire | Space / LMB | FIRE button | RT (7) / A (0) |
-| Hard-light whip | Q / F / C / MMB | WHIP button | B (1) / LT (6) / Y (3) |
-| Ordnance | E / X / RMB | Small button | RB (5) / X (2) |
-| Evade | Shift + direction | Double-tap stick, then push | LB (4) |
-| Pause | Esc / P | II icon | Start (9) |
+| Fire | Space / LMB | FIRE button | RT / bottom face button |
+| Hard-light whip | Q / F / C / MMB | WHIP button | LT / right or top face button |
+| Ordnance | E / X / RMB | Small button | RB / left face button |
+| Evade | Shift + direction | Double-tap stick, then push | LB |
+| Pause | Esc / P | II icon | Menu / View |
+| Menu select / back | Arrows + Enter | Tap | D-pad or stick, bottom face / right face button |
+
+Gamepads use the standard Gamepad API layout, so any controller Safari or Chrome recognises (Xbox, PlayStation, MFi) works, including over Bluetooth on an iPad. Face buttons are named by position because their letters differ between makes. Once a controller is in use the on-screen touch buttons hide; touching the screen brings them back. Press any controller button first so the browser exposes it.
 
 ## Assets
 

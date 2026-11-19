@@ -6,6 +6,28 @@ const DOUBLE_TAP_MS = 300;
 const DASH_ARM_MS = 260;
 
 /**
+ * Standard Gamepad API button indices. The four face buttons are named by
+ * where they sit in the diamond, since the letters printed on them differ
+ * between controller families (Xbox A/B/X/Y, PlayStation, Nintendo, MFi).
+ */
+const PAD = {
+  BOTTOM: 0,
+  RIGHT: 1,
+  LEFT: 2,
+  TOP: 3,
+  LB: 4,
+  RB: 5,
+  LT: 6,
+  RT: 7,
+  VIEW: 8,
+  MENU: 9,
+  UP: 12,
+  DOWN: 13,
+  DPAD_LEFT: 14,
+  DPAD_RIGHT: 15,
+} as const;
+
+/**
  * Unifies keyboard/mouse, touch (virtual analog stick + floating fire button)
  * and the standard Gamepad API into one normalised control state.
  */
@@ -17,6 +39,8 @@ export class InputManager {
   /** Enables arrow/gamepad navigation events for DOM menus. */
   menuMode = true;
   readonly isTouch: boolean;
+  /** Called on every fresh gamepad button press (used to unlock audio). */
+  onPadButton: (() => void) | null = null;
 
   private keys = new Set<string>();
   private mouseFire = false;
@@ -49,6 +73,12 @@ export class InputManager {
   // Gamepad edge detection.
   private padPrev: boolean[] = [];
   private padAxisLatch = { x: 0, y: 0 };
+  /** Fire stays off after a flush until the pad's fire buttons are released. */
+  private padFireBlocked = false;
+  /** True while the player is driving with a gamepad; hides the touch overlay. */
+  private padActive = false;
+  private padConnected = false;
+  private touchWanted = false;
 
   constructor(private readonly surface: HTMLElement) {
     this.isTouch = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
@@ -70,7 +100,16 @@ export class InputManager {
       if (e.button === 0) this.mouseFire = false;
     });
     surface.addEventListener('contextmenu', (e) => e.preventDefault());
+    // Touching the screen hands control back to the on-screen controls.
+    window.addEventListener('touchstart', () => this.setPadActive(false), { capture: true, passive: true });
+    window.addEventListener('gamepaddisconnected', () => this.setPadActive(false));
     this.buildTouchControls();
+  }
+
+  private setPadActive(v: boolean): void {
+    if (v === this.padActive) return;
+    this.padActive = v;
+    this.applyTouchVisibility();
   }
 
   private onKey(e: KeyboardEvent, down: boolean): void {
@@ -194,7 +233,12 @@ export class InputManager {
   }
 
   setTouchVisible(v: boolean): void {
-    this.touchLayer.style.display = v && this.isTouch ? 'block' : 'none';
+    this.touchWanted = v;
+    this.applyTouchVisibility();
+  }
+
+  private applyTouchVisibility(): void {
+    this.touchLayer.style.display = this.touchWanted && this.isTouch && !this.padActive ? 'block' : 'none';
   }
 
   /** Secondary button: `fill` 0..1 sweeps round as it recharges; an empty label means nothing equipped. */
@@ -292,8 +336,10 @@ export class InputManager {
 
     // Gamepads.
     const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+    let connected = false;
     for (const pad of pads) {
       if (!pad || !pad.connected) continue;
+      connected = true;
       const ax = pad.axes[0] ?? 0;
       const ay = pad.axes[1] ?? 0;
       const am = Math.hypot(ax, ay);
@@ -303,25 +349,33 @@ export class InputManager {
       }
       const b = (i: number) => !!pad.buttons[i]?.pressed;
       const edge = (i: number) => b(i) && !this.padPrev[i];
-      if (b(12)) my += 1;
-      if (b(13)) my -= 1;
-      if (b(14)) mx -= 1;
-      if (b(15)) mx += 1;
-      padFire = b(7) || b(0) || (pad.buttons[7]?.value ?? 0) > 0.3;
-      if (edge(5) || edge(2)) this.secondaryQueued = true;
-      if (!this.menuMode && (edge(1) || edge(6) || edge(3))) this.meleeQueued = true;
-      if (edge(4)) {
+      if (pad.buttons.some((_, i) => edge(i))) {
+        this.setPadActive(true);
+        this.onPadButton?.();
+      } else if (am > 0.5) {
+        this.setPadActive(true);
+      }
+      if (b(PAD.UP)) my += 1;
+      if (b(PAD.DOWN)) my -= 1;
+      if (b(PAD.DPAD_LEFT)) mx -= 1;
+      if (b(PAD.DPAD_RIGHT)) mx += 1;
+      const fireHeld = b(PAD.RT) || b(PAD.BOTTOM) || (pad.buttons[PAD.RT]?.value ?? 0) > 0.3;
+      if (!fireHeld) this.padFireBlocked = false;
+      padFire = fireHeld && !this.padFireBlocked && !this.menuMode;
+      if (edge(PAD.RB) || edge(PAD.LEFT)) this.secondaryQueued = true;
+      if (!this.menuMode && (edge(PAD.RIGHT) || edge(PAD.LT) || edge(PAD.TOP))) this.meleeQueued = true;
+      if (edge(PAD.LB)) {
         const len = Math.hypot(mx, my);
         this.dashQueued = len > 0.2 ? { x: mx / len, y: my / len } : { ...this.lastDir };
       }
-      if (edge(9)) this.pauseQueued = true;
+      if (edge(PAD.MENU) || edge(PAD.VIEW)) this.pauseQueued = true;
       if (this.menuMode) {
-        if (edge(12)) this.navQueue.push('up');
-        if (edge(13)) this.navQueue.push('down');
-        if (edge(14)) this.navQueue.push('left');
-        if (edge(15)) this.navQueue.push('right');
-        if (edge(0)) this.navQueue.push('confirm');
-        if (edge(1)) this.navQueue.push('back');
+        if (edge(PAD.UP)) this.navQueue.push('up');
+        if (edge(PAD.DOWN)) this.navQueue.push('down');
+        if (edge(PAD.DPAD_LEFT)) this.navQueue.push('left');
+        if (edge(PAD.DPAD_RIGHT)) this.navQueue.push('right');
+        if (edge(PAD.BOTTOM)) this.navQueue.push('confirm');
+        if (edge(PAD.RIGHT)) this.navQueue.push('back');
         // Stick-to-nav with latch so one push = one step.
         const sx = Math.abs(ax) > 0.6 ? Math.sign(ax) : 0;
         const sy = Math.abs(ay) > 0.6 ? Math.sign(ay) : 0;
@@ -331,6 +385,12 @@ export class InputManager {
       }
       this.padPrev = pad.buttons.map((x) => x.pressed);
       break;
+    }
+    if (connected !== this.padConnected) {
+      this.padConnected = connected;
+      // Menus show the gamepad legend only while a pad is connected.
+      document.documentElement.classList.toggle('pad', connected);
+      if (!connected) this.padPrev = [];
     }
 
     const len = Math.hypot(mx, my);
@@ -385,5 +445,7 @@ export class InputManager {
     this.pauseQueued = false;
     this.navQueue.length = 0;
     this.mouseFire = false;
+    // A button still held from confirming a menu must not open fire.
+    this.padFireBlocked = true;
   }
 }

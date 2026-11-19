@@ -162,6 +162,12 @@
         background: var(--glass); border: 1px solid var(--hair); min-width: 320px; text-shadow: none; }
       .tally b { color: var(--amber); float: right; margin-left: 36px; font-weight: 600; font-variant-numeric: tabular-nums; }
       .help { display: block; font: 500 12px var(--cond); letter-spacing: 0.14em; color: rgba(255, 248, 236, 0.55); margin-top: 14px; line-height: 1.8; }
+      /* Controller legend appears once a pad is connected (the class is set by InputManager). */
+      .help-pad { display: none; }
+      .pad .help-pad { display: block; }
+      .pad .help-touch { display: none; }
+      .help-keys + .help-pad { margin-top: 0; }
+      .help .face { width: 1.15em; height: 1.15em; vertical-align: -0.22em; color: rgba(255, 248, 236, 0.85); }
       .synergy { color: var(--amber); font: 600 12px var(--cond); letter-spacing: 0.1em; margin-top: 12px; padding-top: 8px; border-top: 1px solid rgba(255, 179, 71, 0.35); }
 
       /* ---------- Touch controls ---------- */
