@@ -720,6 +720,23 @@ export abstract class Boss extends Enemy {
     return Math.max(0, this.hp / this.maxHp);
   }
 
+  /** Distance along the sway path, and the pace it advances at. */
+  private sway = 0;
+  private pace = 1;
+
+  /**
+   * Weaves around a hover point once engaged. The path position accumulates,
+   * so a phase change quickens the boss without moving it, and the boss eases
+   * onto the path from wherever its entrance left it.
+   */
+  protected weave(dt: number, x: [number, number], y: [number, number, number], z: [number, number, number]): void {
+    this.pace += (this.speed - this.pace) * Math.min(1, dt * 1.5);
+    this.sway += dt * this.pace;
+    const w = this.sway;
+    _p.set(Math.sin(w * x[1]) * x[0], y[0] + Math.sin(w * y[2]) * y[1], z[0] + Math.sin(w * z[2]) * z[1]);
+    this.pos.lerp(_p, Math.min(1, dt * 3));
+  }
+
   protected get speed(): number {
     return this.phase === 3 ? 1.35 : this.phase === 2 ? 1.15 : 1;
   }
@@ -867,7 +884,6 @@ export class BeastBoss extends Boss {
 
   update(dt: number, ctx: GameContext): void {
     this.t += dt;
-    const sp = this.speed;
     const prevY = this.pos.y;
     if (this.entering) {
       this.pos.z += (-32 - this.pos.z) * Math.min(1, dt * 1.0);
@@ -878,9 +894,7 @@ export class BeastBoss extends Boss {
         ctx.sfx.roar(2);
       }
     } else {
-      this.pos.x = Math.sin(this.t * 0.45 * sp) * 7;
-      this.pos.y = 6 + Math.sin(this.t * 0.9 * sp) * 1.8;
-      this.pos.z = -32 + Math.sin(this.t * 0.3) * 3;
+      this.weave(dt, [7, 0.45], [6, 1.8, 0.9], [-32, 3, 0.3]);
     }
     if (this.aquatic && (prevY < 0) !== (this.pos.y < 0)) splash(ctx, this.pos.x, this.pos.z, 3);
 
@@ -1013,9 +1027,7 @@ export class IdolBoss extends Boss {
         ctx.sfx.roar(2.2);
       }
     } else {
-      this.pos.x = Math.sin(this.t * 0.4 * sp) * 6.5;
-      this.pos.y = 6.5 + Math.sin(this.t * 0.75 * sp) * 1.4;
-      this.pos.z = -36 + Math.sin(this.t * 0.27) * 3;
+      this.weave(dt, [6.5, 0.4], [6.5, 1.4, 0.75], [-36, 3, 0.27]);
     }
     const m = this.model;
     m.root.position.copy(this.pos);
