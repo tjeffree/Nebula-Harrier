@@ -6,14 +6,19 @@ import { ATLAS, createPlayerModel, type PlayerModel } from '../procgen/ModelFact
 import type { Archetype, RunStats } from '../roguelite/BoonRegistry';
 import type { ParticleSystem, PlayerTarget, ProjectileSystem, SpriteBatch } from './ProjectileSystem';
 
-/** Kinematic constants from the spec. */
-export const ACCEL = 48.0;
-export const DAMPING = 6.5;
+/**
+ * Flight feel: about 12 units/s flat out, reached in a quarter of a second, so
+ * she can cross the lane in time to answer what is coming.
+ */
+export const ACCEL = 100.0;
+export const DAMPING = 8.2;
+/** Extra thrust when reversing, which kills the floaty turn-around. */
+const COUNTER_THRUST = 1.6;
 export const BOUNDS = { minX: -9.5, maxX: 9.5, minY: 0.2, maxY: 7.5 };
 const GROUND_Y = 0.25;
 /** Depth of the Harrier's rail plane; slightly ahead of z=0 so the full model stays in frame at max altitude. */
 export const PLAYER_Z = -2.5;
-const DASH_IMPULSE = 30;
+const DASH_IMPULSE = 40;
 /** Collision sphere centre sits at chest height above the feet. */
 const CHEST = 0.9;
 
@@ -57,11 +62,19 @@ export class Player implements PlayerTarget {
   private jetAcc = 0;
   private sprayAcc = 0;
   private boltColor = 0xffd23f;
+  private recoil = 0;
+  private lean = 0;
+  /** 1 just after an evade, fading out; drives the camera kick. */
+  get dashKick(): number {
+    return this.dashSpin;
+  }
   /** Flying over open sea: skim instead of running. */
   overWater = false;
   /** Whip swing pose from the whip (-1..1), drives the left arm. */
   whipPose = 0;
   whipDrawn = false;
+  /** Story mode: hits are a harmless bounce. */
+  invincible = false;
 
   constructor(private readonly scene: THREE.Scene) {}
 
@@ -78,7 +91,7 @@ export class Player implements PlayerTarget {
   setArchetype(a: Archetype): void {
     if (this.model) {
       this.scene.remove(this.model.root);
-      for (const m of this.model.materials) m.dispose();
+      this.model.material.dispose();
       for (const f of this.model.flames) (f.material as THREE.Material).dispose();
     }
     this.model = createPlayerModel(a.accent, a.trim);
@@ -113,6 +126,11 @@ export class Player implements PlayerTarget {
 
   takeDamage(amount: number): void {
     if (!this.vulnerable()) return;
+    if (this.invincible) {
+      this.hitInvuln = 1.2;
+      bus.emit('player:hit', { damage: 0, hp: this.hp });
+      return;
+    }
     if (this.shieldUp) {
       this.shieldUp = false;
       this.shieldT = 0;
@@ -137,18 +155,20 @@ export class Player implements PlayerTarget {
     const s = this.stats;
 
     // --- Inertia model ---------------------------------------------------
-    //   v(t+1) = (v(t) + a_input·Δt) · (1 − γ·Δt)
+    //   v(t+1) = (v(t) + a_input·Δt) · e^(−γ·Δt)
     //   p(t+1) = p(t) + v(t+1)·Δt
-    const ax = ctx.controlsEnabled ? input.moveX * ACCEL : 0;
-    const ay = ctx.controlsEnabled ? input.moveY * ACCEL : 0;
-    const damp = 1 - DAMPING * dt;
+    let ax = ctx.controlsEnabled ? input.moveX * ACCEL : 0;
+    let ay = ctx.controlsEnabled ? input.moveY * ACCEL : 0;
+    if (ax * this.vel.x < 0) ax *= COUNTER_THRUST;
+    if (ay * this.vel.y < 0) ay *= COUNTER_THRUST;
+    const damp = Math.exp(-DAMPING * dt);
     this.vel.x = (this.vel.x + ax * dt) * damp;
     this.vel.y = (this.vel.y + ay * dt) * damp;
 
     // --- Evade / dash ------------------------------------------------------
     this.dashCooldownLeft = Math.max(0, this.dashCooldownLeft - dt);
-    const dash = input.consumeDash();
-    if (dash && ctx.controlsEnabled && this.dashCooldownLeft <= 0) {
+    const dash = input.consumeDash(this.dashCooldownLeft <= 0);
+    if (dash && ctx.controlsEnabled) {
       this.vel.x += dash.x * DASH_IMPULSE;
       this.vel.y += dash.y * DASH_IMPULSE;
       this.dashCooldownLeft = s.dashCooldown;
@@ -212,6 +232,7 @@ export class Player implements PlayerTarget {
 
   private fire(ctx: PlayerUpdateContext): void {
     const s = this.stats;
+    this.recoil = 1;
     this.model.root.updateMatrixWorld();
     this.model.muzzle.getWorldPosition(_a);
     // Shots run parallel to the rail (-Z) from chest height, converging on the
@@ -250,66 +271,94 @@ export class Player implements PlayerTarget {
     const m = this.model;
     m.root.position.copy(this.pos);
     // Banking: roll from X velocity, pitch from Y velocity.
-    this.dashSpin = Math.max(0, this.dashSpin - dt * 3.2);
-    const spin = (1 - this.dashSpin) * Math.PI * 2 * (this.dashSpin > 0 ? 1 : 0);
-    m.root.rotation.z = -this.vel.x * 0.045 + spin * this.dashSpinDir;
-    m.root.rotation.x = this.vel.y * 0.02;
-    m.root.rotation.y = this.vel.x * 0.015;
+    this.dashSpin = Math.max(0, this.dashSpin - dt * 2.8);
+    const e = 1 - this.dashSpin;
+    const spin = this.dashSpin > 0 ? (1 - Math.pow(1 - e, 2.2)) * Math.PI * 2 : 0;
+    this.lean += (this.vel.x - this.lean) * Math.min(1, dt * 9);
+    m.root.rotation.z = -this.lean * 0.045 + spin * this.dashSpinDir;
+    m.root.rotation.x = this.vel.y * 0.022;
+    m.root.rotation.y = -this.lean * 0.022;
 
+    const t = performance.now() * 0.001;
     const grounded = this.pos.y <= GROUND_Y && !this.overWater;
+    const ease = (o: THREE.Object3D, x: number, k: number) => {
+      o.rotation.x += (x - o.rotation.x) * k;
+    };
     if (grounded) {
-      // Running gait driven by rail speed.
-      this.runPhase += dt * ctx.railSpeed * 0.32;
+      // Sprint driven by rail speed: hips drive, knees fold, shoulders counter-rotate.
+      this.runPhase += dt * ctx.railSpeed * 0.31;
       const sn = Math.sin(this.runPhase);
-      m.legL.rotation.x = sn * 0.85;
-      m.legR.rotation.x = -sn * 0.85;
-      // Knees fold backward (shin swings toward +Z).
-      m.shinL.rotation.x = -Math.max(0, -sn) * 1.3 - 0.1;
-      m.shinR.rotation.x = -Math.max(0, sn) * 1.3 - 0.1;
-      m.armL.rotation.x = -sn * 0.6;
-      m.body.position.y = Math.abs(Math.cos(this.runPhase)) * 0.09;
-      m.body.rotation.x = -0.08;
+      const cs = Math.cos(this.runPhase);
+      const k = Math.min(1, dt * 22);
+      ease(m.legL, sn * 0.95 + 0.18, k);
+      ease(m.legR, -sn * 0.95 + 0.18, k);
+      ease(m.shinL, -0.25 - 1.45 * Math.max(0, -cs * 0.75 - sn * 0.4), k);
+      ease(m.shinR, -0.25 - 1.45 * Math.max(0, cs * 0.75 + sn * 0.4), k);
+      ease(m.footL, -0.1 - Math.max(0, -sn) * 0.5, k);
+      ease(m.footR, -0.1 - Math.max(0, sn) * 0.5, k);
+      ease(m.armL, -sn * 0.85, k);
+      ease(m.foreL, 0.9, k);
+      m.body.position.y = Math.abs(cs) * 0.1;
+      m.body.rotation.x = -0.2;
+      m.chest.rotation.y = sn * 0.16;
+      ease(m.head, 0.18, k);
     } else {
-      // Airborne: legs trail behind with bent knees, body leans into flight.
-      const k = Math.min(1, dt * 8);
-      m.legL.rotation.x += (0.15 - m.legL.rotation.x) * k;
-      m.legR.rotation.x += (-0.1 - m.legR.rotation.x) * k;
-      m.shinL.rotation.x += (-0.85 - m.shinL.rotation.x) * k;
-      m.shinR.rotation.x += (-0.55 - m.shinR.rotation.x) * k;
-      m.armL.rotation.x += (-0.3 - m.armL.rotation.x) * k;
-      m.body.position.y += (Math.sin(performance.now() * 0.004) * 0.05 - m.body.position.y) * k;
-      m.body.rotation.x += (-0.3 - m.body.rotation.x) * k;
+      // Airborne: she lies into the flight, legs trailing and fluttering with
+      // the jet, tucking to climb and stretching to dive.
+      const k = Math.min(1, dt * 7);
+      const climb = THREE.MathUtils.clamp(this.vel.y / 11, -1, 1);
+      const flutter = Math.sin(t * 7.3) * 0.05;
+      ease(m.legL, -0.12 + climb * 0.3 + flutter, k);
+      ease(m.legR, 0.22 + climb * 0.45 - flutter, k);
+      ease(m.shinL, -0.55 - climb * 0.25 - flutter, k);
+      ease(m.shinR, -1.15 - climb * 0.3 + flutter, k);
+      ease(m.footL, -0.75, k);
+      ease(m.footR, -0.65, k);
+      ease(m.armL, -0.55 - climb * 0.25, k);
+      ease(m.foreL, 0.55, k);
+      m.body.position.y += (Math.sin(t * 3.2) * 0.06 - m.body.position.y) * k;
+      m.body.rotation.x += (-0.42 + climb * 0.16 - m.body.rotation.x) * k;
+      m.chest.rotation.y += (-this.lean * 0.012 - m.chest.rotation.y) * k;
+      ease(m.head, 0.36, k);
     }
+    m.head.rotation.y += (-this.lean * 0.035 - m.head.rotation.y) * Math.min(1, dt * 8);
+    m.legL.rotation.z = -0.05 - this.lean * 0.012;
+    m.legR.rotation.z = 0.05 - this.lean * 0.012;
+    // Gun arm kicks with each shot and otherwise holds level against the body's pitch.
+    this.recoil = Math.max(0, this.recoil - dt * 11);
+    m.armR.rotation.x = -m.body.rotation.x * 0.85 + this.recoil * 0.09;
     // Whip arm: raised forward and swept across the body with the lash.
     const wp = this.whipPose;
     if (wp !== 0) {
-      m.armL.rotation.x = -1.35;
-      m.armL.rotation.y = wp * 0.9;
+      m.armL.rotation.x = 1.35;
+      m.foreL.rotation.x = 0.25;
+      m.armL.rotation.y = -wp * 0.9;
       m.armL.rotation.z = -0.12 - wp * 0.25;
-      m.body.rotation.y = wp * 0.3;
+      m.body.rotation.y = -wp * 0.3;
     } else {
       const k = Math.min(1, dt * 10);
       m.armL.rotation.y += -m.armL.rotation.y * k;
-      m.armL.rotation.z += (-0.12 - m.armL.rotation.z) * k;
+      m.armL.rotation.z += (-0.16 - m.armL.rotation.z) * k;
       m.body.rotation.y += -m.body.rotation.y * k;
     }
-    m.whipGlow.uniforms.uFlash.value = this.whipDrawn ? 0.6 : 0;
+    m.material.uniforms.uGlow.value = this.whipDrawn ? 11 : 5;
     // Ponytail and scarf stream behind, lifting with speed and flicking as she moves.
-    const t = performance.now() * 0.001;
-    const lift = grounded ? 0.15 : 0.55;
+    const lift = grounded ? 0.05 : 0.3;
     for (let i = 0; i < m.hair.length; i++) {
-      m.hair[i].rotation.x = (i === 0 ? 0.9 - lift : 0.15 - lift * 0.15) + Math.sin(t * 9 - i * 1.1) * 0.08 + this.vel.y * 0.01;
-      m.hair[i].rotation.y = Math.sin(t * 6 - i * 0.9) * 0.12 - this.vel.x * 0.012;
+      m.hair[i].rotation.x = (i === 0 ? -0.38 + lift : -0.02) + Math.sin(t * 9 - i * 1.1) * (0.05 + i * 0.012) - this.vel.y * 0.012;
+      m.hair[i].rotation.y = Math.sin(t * 6 - i * 0.9) * 0.09 - this.lean * 0.014;
     }
     for (let i = 0; i < m.scarf.length; i++) {
-      m.scarf[i].rotation.x = (i === 0 ? 0.2 - lift * 0.4 : 0.05) + Math.sin(t * 11 - i * 1.3) * 0.18;
-      m.scarf[i].rotation.y = Math.sin(t * 7 - i * 1.0) * 0.25 - this.vel.x * 0.015;
+      m.scarf[i].rotation.x = (i === 0 ? 0.12 + lift * 0.5 : 0.03) + Math.sin(t * 11 - i * 1.25) * (0.07 + i * 0.03) - this.vel.y * 0.01;
+      m.scarf[i].rotation.y = Math.sin(t * 7 - i * 1.0) * 0.14 - this.lean * 0.017;
     }
-    // Thrust flames flicker, and burn shorter while running on the ground.
-    const thrustLen = grounded ? 0.45 : 1;
+    // Thrust flames flicker, lengthen as she climbs or evades, and idle on the ground.
+    const thrustLen = (grounded ? 0.4 : 1 + Math.max(0, this.vel.y) * 0.035) + this.dashSpin * 0.9;
     for (const f of m.flames) {
-      f.scale.set(1, thrustLen * (0.85 + Math.random() * 0.3), 1);
-      (f.material as THREE.ShaderMaterial).uniforms.uPower.value = 2.4 + Math.random() * 0.8;
+      f.scale.set(1 + this.dashSpin * 0.5, thrustLen * (0.88 + Math.random() * 0.24), 1 + this.dashSpin * 0.5);
+      const u = (f.material as THREE.ShaderMaterial).uniforms;
+      u.uPower.value = 3.2 + Math.random() * 0.9 + this.dashSpin * 3;
+      u.uPhase.value = t * 40;
     }
 
     // Hit flicker.
@@ -350,7 +399,7 @@ export class Player implements PlayerTarget {
         );
       }
     }
-    for (const mat of m.materials) mat.uniforms.uFlash.value = this.invuln > 0 ? 0.35 : 0;
+    m.material.uniforms.uFlash.value = this.invuln > 0 ? 0.3 : 0;
   }
 
   renderSprites(batch: SpriteBatch, time: number): void {

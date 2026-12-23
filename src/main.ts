@@ -5,6 +5,8 @@ import { bus } from './core/EventBus';
 import { SoundSynth } from './audio/SoundSynth';
 import { MusicTrackGen } from './audio/MusicTrackGen';
 import { Player } from './entities/Player';
+import { Reticle } from './entities/Reticle';
+import { ShardField } from './entities/Shards';
 import { Ordnance, SECONDARIES } from './entities/Ordnance';
 import { ArcRenderer, ParticleSystem, ProjectileSystem, SpriteBatch, type Hittable } from './entities/ProjectileSystem';
 import { Enemy, EnemyManager, InstanceWriter, type GameContext } from './entities/EnemyBase';
@@ -12,7 +14,10 @@ import { BeastBoss, Boss, HydraStalk, IdolBoss, Leaper, Mammoth, PropField, Razo
 import { HardLightWhip } from './entities/Whip';
 import { ATLAS, createBlobShadow, createGround, createSky, loadAtlas } from './procgen/ModelFactory';
 import { createSwarmMeshes, type SwarmMeshes } from './procgen/BeastModels';
+import { GroundCover } from './procgen/GroundCover';
 import { createPropMeshes } from './procgen/PropModels';
+import { loadSculpts, type SculptMaterial } from './procgen/Sculpts';
+import { applySurfaces, loadSurfaces } from './procgen/Textures';
 import { globalUniforms } from './procgen/Shaders';
 import {
   BIOMES,
@@ -20,21 +25,22 @@ import {
   PALETTES,
   SECTOR_COUNT,
   SECTOR_DURATION,
+  STORY,
   WaveDirector,
   generateNodeChoices,
   mulberry32,
   resolveModifiers,
+  weighted,
   type Biome,
   type BiomeId,
-  type PropKind,
   type SectorNode,
   type SectorPalette,
   type Spawner,
 } from './procgen/SectorBuilder';
 import { ARCHETYPES, BOONS, BoonRegistry, type ArchetypeId, type BoonId, type RunStats } from './roguelite/BoonRegistry';
-import { MetaStore, UPGRADE_INFO, type UpgradeId } from './roguelite/MetaStore';
+import { MetaStore, UPGRADE_INFO, type Settings, type UpgradeId } from './roguelite/MetaStore';
 
-type State = 'title' | 'map' | 'sector' | 'bossIntro' | 'boss' | 'clear' | 'draft' | 'warp' | 'dying' | 'over' | 'victory' | 'shop';
+type State = 'title' | 'settings' | 'map' | 'sector' | 'bossIntro' | 'boss' | 'clear' | 'draft' | 'warp' | 'dying' | 'over' | 'victory' | 'shop';
 const PLAY_STATES: ReadonlySet<State> = new Set(['sector', 'bossIntro', 'boss', 'clear', 'warp', 'dying']);
 
 const params = new URLSearchParams(location.search);
@@ -44,6 +50,8 @@ const AUTOSTART = params.has('autostart');
 const START_SECTOR = Math.max(1, Math.min(SECTOR_COUNT, Number(params.get('sector')) || 1));
 const FORCE_BIOME = BIOMES[params.get('biome') as BiomeId] as Biome | undefined;
 const SKIP_TO_BOSS = params.has('boss');
+const FORCE_STORY = params.has('story');
+const FORCE_PALETTE = params.has('palette') ? PALETTES[Number(params.get('palette')) % PALETTES.length] : undefined;
 const BASE_RAIL_SPEED = 38;
 /** Seconds a combo survives without another kill. */
 const COMBO_WINDOW = 1.1;
@@ -82,8 +90,17 @@ class Game {
   private readonly props: PropField;
   private readonly swarmMeshes: SwarmMeshes;
   private readonly whip = new HardLightWhip();
+  private readonly cover = new GroundCover();
+  private readonly shards = new ShardField();
+  private readonly reticle = new Reticle();
+  private aimTarget: Enemy | null = null;
+  /** This run is a story-mode run (fixed when it starts). */
+  private story = false;
+  private shardCount = 0;
+  private camRoll = 0;
   private readonly whipAt = new THREE.Vector3();
   private readonly foliage: THREE.Color[] = [];
+  private readonly plants: THREE.Color[] = [];
   private biome: Biome = BIOMES.ocean;
   private visited: BiomeId[] = [];
   private readonly shadow: THREE.Mesh;
@@ -120,7 +137,7 @@ class Game {
   private readonly chainBuf: Enemy[] = [];
   private readonly camLook = new THREE.Vector3();
   private readonly aimPoint = new THREE.Vector3();
-  private lastHud = { score: -1, time: -1, mult: '', hp: -1, sec: '' };
+  private lastHud = { score: -1, time: -1, mult: '', hp: -1, sec: '', shards: -1 };
   private menuReturn: (() => void) | null = null;
 
   // DOM.
@@ -134,6 +151,7 @@ class Game {
   constructor() {
     const container = $('#game');
     this.engine = new Engine(container);
+    this.engine.onQuality = (q) => this.cover.setQuality(q);
     this.input = new InputManager(this.engine.renderer.domElement);
     this.music = new MusicTrackGen(this.sfx);
     const scene = this.engine.scene;
@@ -142,14 +160,15 @@ class Game {
     scene.add(this.sky);
     scene.fog = new THREE.Fog(0xe2b38a, 45, 235);
     scene.add(createGround());
-    const propMeshes = createPropMeshes(64);
-    for (const k of propMeshes) scene.add(k.a, k.b);
+    const propMeshes = createPropMeshes(110);
+    for (const k of propMeshes) scene.add(...k.variants);
+    scene.add(this.cover.group, this.shards.mesh, this.reticle.group);
     this.props = new PropField(propMeshes);
     this.shadow = createBlobShadow();
     scene.add(this.shadow);
     this.swarmMeshes = createSwarmMeshes();
     const sw = this.swarmMeshes;
-    scene.add(sw.flockBody, sw.wingL, sw.wingR, sw.leaper, sw.segment);
+    scene.add(sw.flockBody, sw.wingL, sw.wingR, sw.leaper);
     this.batch = new SpriteBatch(8192, loadAtlas());
     scene.add(this.batch.mesh);
     scene.add(this.arcs.lines);
@@ -177,7 +196,6 @@ class Game {
         wingL: new InstanceWriter(sw.wingL),
         wingR: new InstanceWriter(sw.wingR),
         leaper: new InstanceWriter(sw.leaper),
-        segment: new InstanceWriter(sw.segment),
       },
       biome: BIOMES.ocean,
       accentColor: new THREE.Color(BIOMES.ocean.marking),
@@ -196,10 +214,22 @@ class Game {
       },
       spawnSerpent: (rng) => this.enemies.add(new Serpent(this.ctx, (rng() - 0.5) * 8, 3.5 + rng() * 2.5, this.biome.water > 0)),
       spawnMammoth: (rng) => this.enemies.add(new Mammoth(this.ctx, (rng() - 0.5) * 8)),
-      spawnProp: (x, s, rng) => this.spawnProp(x, s, rng),
+      spawnProp: (kind, x, s, hue) => this.props.spawn(kind, x, s, hue),
+      spawnShard: (x, y, trail, n) => this.shards.spawn(x, y, trail, n),
       aliveCost: () => this.enemies.aliveCost(),
     };
 
+    this.shards.onCollect = (x, y, z, streak, complete) => {
+      this.shardCount++;
+      const pts = Math.round((complete ? 500 : 20 * Math.min(streak, 10)) * this.stats.scoreMul);
+      this.score += pts;
+      this.sfx.shard(streak);
+      if (!complete) return;
+      this.player.hp = Math.min(this.stats.maxHp, this.player.hp + 6);
+      this.popup(x, y + 0.8, z - 2, this.story ? `ALL OF THEM! +${pts}` : `FULL TRAIL +${pts}`, 'cores');
+      this.sfx.boon();
+      this.input.rumble(0.25, 90);
+    };
     this.projectiles.onPlayerBulletHit = (t, x, y, z, dmg) => this.onBulletHit(t, x, y, z, dmg);
     this.applyBiome(BIOMES.ocean);
     this.applyPalette(PALETTES[0]);
@@ -252,7 +282,8 @@ class Game {
         this.comboEl.classList.add('bump');
       }
       const big = e.kind === 'mammoth' ? 1.6 : e.kind === 'serpent' ? 1.3 : e.kind === 'stalk' ? 1.1 : 0.7;
-      this.sfx.explosion(big);
+      this.sfx.explosion(this.story ? big * 0.5 : big);
+      if (big > 1.2) this.input.rumble(0.5, 160);
       this.shake = Math.max(this.shake, big > 1.2 ? 0.5 : 0.15);
       if (this.state === 'sector' || this.state === 'boss') this.ordnance.maybeDrop(e.x, e.y, e.z, e.kind);
     });
@@ -263,8 +294,11 @@ class Game {
     bus.on('player:hit', (e) => {
       if (e.damage === 0) {
         this.sfx.shieldBreak();
+        this.input.rumble(0.3, 100);
+        if (this.story) this.particles.burst(this.player.x, this.player.y, this.player.z, 14, 7, 1.8, 1.4, 0.6, 0.5);
         return;
       }
+      this.input.rumble(0.85, 220);
       this.sfx.playerHit();
       this.damageFlash = 1;
       this.shake = Math.max(this.shake, 0.6);
@@ -288,7 +322,9 @@ class Game {
       $('#boss').classList.add('on');
     });
     bus.on('boss:phase', (e) => {
-      this.showBanner(`PHASE ${e.phase}`, e.phase === 3 ? 'IT IS FRENZIED' : 'IT IS ENRAGED', true);
+      if (this.story) this.showBanner('KEEP GOING!', e.phase === 3 ? 'NEARLY THERE' : 'IT IS WORKING');
+      else this.showBanner(`PHASE ${e.phase}`, e.phase === 3 ? 'IT IS FRENZIED' : 'IT IS ENRAGED', true);
+      this.input.rumble(0.7, 260);
       this.sfx.explosion(1.5);
       this.shake = 0.8;
     });
@@ -349,11 +385,18 @@ class Game {
   }
 
   private startRun(): void {
+    this.story = FORCE_STORY || this.meta.profile.settings.story;
+    this.particles.starry = this.story;
+    this.player.invincible = this.story;
+    this.hud.classList.toggle('story', this.story);
+    this.shardCount = 0;
+    this.applySettings();
     const arch = ARCHETYPES[this.meta.profile.selected_archetype];
     this.boons.reset();
     this.player.setArchetype(arch);
     this.stats = this.boons.computeStats(arch, this.metaBonuses());
     this.player.reset(this.stats);
+    this.player.pos.y = 2.6;
     this.ordnance.reset(this.meta.tier('ordnance_bay') > 0 ? 'nova' : null);
     this.whip.reset();
     this.whip.setColor(arch.trim);
@@ -413,6 +456,8 @@ class Game {
     this.particles.clear();
     this.arcs.clear();
     this.props.clear();
+    this.shards.clear();
+    this.reticle.group.visible = false;
     this.whip.reset();
     this.mines.length = 0;
     this.ordnance.clearField();
@@ -420,15 +465,21 @@ class Game {
     $('#boss').classList.remove('on');
   }
 
+  /** Seconds before this sector's apex beast. */
+  private get sectorLength(): number {
+    return QUICK ? 10 : this.story ? STORY.duration : SECTOR_DURATION;
+  }
+
   private startSector(node: SectorNode): void {
     if (FORCE_BIOME) node = { ...node, biome: FORCE_BIOME };
     this.node = node;
     this.ctx.sector = this.sector;
-    this.ctx.fx = resolveModifiers(node.modifiers);
+    if (FORCE_PALETTE) node = { ...node, palette: FORCE_PALETTE };
+    this.ctx.fx = resolveModifiers(node.modifiers, this.story);
     this.applyBiome(node.biome);
     this.applyPalette(node.palette);
     this.director = new WaveDirector(this.sector, node.omega, this.ctx.fx, node.biome, node.seed);
-    this.sectorTime = SKIP_TO_BOSS ? (QUICK ? 10 : SECTOR_DURATION) : 0;
+    this.sectorTime = SKIP_TO_BOSS ? this.sectorLength : 0;
     this.music.setSeed(node.seed);
     this.music.setMode('run');
     this.sfx.startEngine();
@@ -451,10 +502,12 @@ class Game {
     g.uRidge.value = b.ridge;
     g.uIsland.value = b.water > 0 ? 0.25 : 0;
     this.props.setRock(b.groundB);
-    this.foliage.length = 0;
-    for (const c of b.foliage) this.foliage.push(new THREE.Color(c));
+    this.foliage.splice(0, Infinity, ...b.foliage.map((c) => new THREE.Color(c)));
+    this.plants.splice(0, Infinity, ...b.plants.map((c) => new THREE.Color(c)));
     const sw = this.swarmMeshes;
-    for (const m of [sw.flockBody, sw.wingL, sw.wingR, sw.leaper, sw.segment]) (m.material as THREE.MeshStandardMaterial).color.set(b.hide);
+    for (const m of [sw.flockBody, sw.wingL, sw.wingR, sw.leaper]) (m.material as SculptMaterial).uniforms.uBase.value.set(b.hide);
+    applySurfaces(b);
+    this.cover.setBiome(b);
     this.ctx.accentColor.set(b.marking);
     this.player.overWater = b.water > 0;
   }
@@ -494,40 +547,46 @@ class Game {
     e.hemi.color.set(p.hemiSky);
     e.hemi.groundColor.set(p.hemiGround);
     e.hemi.intensity = p.hemiIntensity;
-    e.setBloom(p.bloom, 0.55, 0.88);
+    e.setBloom(p.bloom, 0.6, 0.92);
+    e.setShafts(0.55 * p.sunGlow);
     e.setGrade(p.grade, p.exposure);
     e.updateEnvironment(this.sky);
   }
 
-  private spawnProp(x: number, s: number, rng: () => number): void {
-    const opts = Object.entries(this.biome.props) as [PropKind, number][];
-    let r = rng() * opts.reduce((a, o) => a + o[1], 0);
-    let kind = opts[0][0];
-    for (const [k, w] of opts) {
-      r -= w;
-      if (r <= 0) {
-        kind = k;
-        break;
-      }
-    }
-    this.props.spawn(kind, x, kind === 'moai' ? s * 1.25 : s);
+  private arenaDist = 0;
+  /** Flanking scenery only: menus, warps and boss arenas keep the lane open. */
+  private buildArena(dt: number): void {
+    this.arenaDist -= this.ctx.railSpeed * dt;
+    if (this.arenaDist > 0) return;
+    this.arenaDist = 5 + Math.random() * 9;
+    const b = this.biome;
+    const side = Math.random() < 0.5 ? -1 : 1;
+    if (Math.random() < 0.5) this.props.spawn(weighted(b.props, Math.random()), side * (13 + Math.random() * 20), 0.9 + Math.random() * 0.8, Math.random());
+    else this.props.spawn(weighted(b.understory, Math.random()), side * (10.5 + Math.random() * 14), 0.8 + Math.random() * 0.9, Math.random());
   }
 
   private spawnFlock(n: number, rng: () => number): void {
     const side = rng() < 0.5 ? -1 : 1;
     const baseY = 1.5 + rng() * 4.5;
-    const formation = Math.floor(rng() * 3);
+    const formation = Math.floor(rng() * 5);
     for (let i = 0; i < n; i++) {
       const k = i - (n - 1) / 2;
       let ax = k * 2.6 + (rng() - 0.5) * 2;
       let ay = baseY;
       if (formation === 1) ay = baseY + Math.abs(k) * 0.9; // V
       if (formation === 2) ay = baseY + Math.sin(i * 1.3) * 1.5; // wave
+      if (formation === 3 && n >= 4) {
+        // Ring.
+        ax = Math.cos((i / n) * Math.PI * 2) * 4.2;
+        ay = 4 + Math.sin((i / n) * Math.PI * 2) * 2.6;
+      }
+      const wing = formation === 4 ? (i % 2 ? 1 : -1) : side; // pincer: both flanks at once
+      if (formation === 4) ax = wing * (3 + Math.floor(i / 2) * 2.4);
       ax = Math.max(-9, Math.min(9, ax + side * 1.5));
       ay = Math.max(0.8, Math.min(7.2, ay));
       const anchor = new THREE.Vector3(ax, ay, -28 - rng() * 14);
-      const start = new THREE.Vector3(ax * 1.4 + side * 10, ay + 3 + rng() * 4, -175);
-      this.enemies.add(new Razorwing(this.ctx, start, anchor, i * 0.22, side));
+      const start = new THREE.Vector3(ax * 1.4 + wing * (formation === 4 ? 26 : 10), ay + 3 + rng() * 4, -175);
+      this.enemies.add(new Razorwing(this.ctx, start, anchor, i * 0.22, wing));
     }
   }
 
@@ -554,15 +613,18 @@ class Game {
 
   private endRun(victory: boolean): void {
     this.sfx.setEngine(0, 0, false);
-    const base = this.score / 200 + this.kills * 0.4 + this.coresBonus + this.comboCoresEarned;
-    const cores = Math.floor(base * (victory ? 1.25 : 1));
+    const base = this.score / 200 + this.kills * 0.4 + this.coresBonus + this.comboCoresEarned + this.shardCount * 0.5;
+    const cores = Math.floor(base * (victory ? 1.25 : 1) * (this.story ? STORY.rewardMul : 1));
     const prof = this.meta.profile;
-    const best = this.score > prof.best_score;
-    prof.best_score = Math.max(prof.best_score, this.score);
+    // Story runs cannot be lost, so they never set the record.
+    const best = !this.story && this.score > prof.best_score;
+    if (best) prof.best_score = this.score;
     prof.runs++;
     this.meta.addCores(cores);
     this.music.setMode('title');
     this.setState(victory ? 'victory' : 'over');
+    this.player.invincible = false;
+    this.particles.starry = false;
     this.showRunSummary(victory, cores, best);
   }
 
@@ -643,10 +705,11 @@ class Game {
   private aimAssist(x: number, y: number, z: number): THREE.Vector3 | null {
     let best: Enemy | null = null;
     let bestD = Infinity;
+    const help = this.story ? 3.2 : 1;
     for (const e of this.enemies.list) {
       if (!e.alive || !e.active || e.pos.z > z - 8) continue;
       // Window widens slightly with distance (perspective-fair).
-      const win = 1.6 + e.radius + (z - e.pos.z) * 0.02;
+      const win = (1.6 + (z - e.pos.z) * 0.02) * help + e.radius;
       const dx = e.pos.x - x;
       const dy = e.pos.y - y;
       const d = dx * dx + dy * dy;
@@ -655,6 +718,7 @@ class Game {
         best = e;
       }
     }
+    this.aimTarget = best;
     return best ? this.aimPoint.copy(best.pos) : null;
   }
 
@@ -713,7 +777,7 @@ class Game {
     // Rail speed (warp boosts it).
     const targetBoost = this.state === 'warp' ? 4 : 1;
     this.railBoost += (targetBoost - this.railBoost) * Math.min(1, dt * 1.6);
-    const rail = BASE_RAIL_SPEED * (playing ? this.stats.railSpeedMul : 0.7) * this.railBoost;
+    const rail = BASE_RAIL_SPEED * (playing ? this.stats.railSpeedMul * (this.story ? STORY.railMul : 1) : 0.7) * this.railBoost;
     this.ctx.railSpeed = rail;
     globalUniforms.uScroll.value += rail * dt;
 
@@ -729,15 +793,22 @@ class Game {
     sw.wingL.begin();
     sw.wingR.begin();
     sw.leaper.begin();
-    sw.segment.begin();
     // The main island looms ever larger across the sea crossing.
     if (this.biome.water > 0 && this.state !== 'title') {
-      const dur = QUICK ? 10 : SECTOR_DURATION;
+      const dur = this.sectorLength;
       const prog = this.state === 'sector' ? this.sectorTime / dur : 1;
       globalUniforms.uIsland.value = 0.25 + 0.75 * Math.min(1, prog);
     }
 
     const controlsEnabled = playing && this.state !== 'warp' && this.state !== 'dying';
+    // Mouse steering: fly toward the pointer unless keys or a stick are in use.
+    const input = this.input;
+    if (controlsEnabled && input.options.mouseSteer && input.pointer.active && !input.steering && !input.isTouch) {
+      const tx = input.pointer.x * 10.5;
+      const ty = 3.6 + input.pointer.y * 5.2;
+      input.moveX = Math.max(-1, Math.min(1, (tx - this.player.pos.x) * 0.55));
+      input.moveY = Math.max(-1, Math.min(1, (ty - this.player.pos.y) * 0.55));
+    }
     this.player.update(dt, {
       input: this.input,
       projectiles: this.projectiles,
@@ -748,12 +819,16 @@ class Game {
       controlsEnabled,
       aimAssist: (x, y, z) => this.aimAssist(x, y, z),
     });
-    if (this.input.consumeSecondary() && controlsEnabled && this.player.alive) {
+    const canAct = controlsEnabled && this.player.alive;
+    const second = this.input.consumeSecondary(canAct && !!this.ordnance.equipped && this.ordnance.cooldownLeft <= 0);
+    if (second && canAct) {
       const at = this.player.launchPoint(this.launchAt);
-      if (this.ordnance.tryFire(at.x, at.y, at.z, this.ordnanceCtx())) this.shake = Math.max(this.shake, 0.35);
-      else this.sfx.deny();
+      if (second === 'fire' && this.ordnance.tryFire(at.x, at.y, at.z, this.ordnanceCtx())) {
+        this.shake = Math.max(this.shake, 0.35);
+        this.input.rumble(0.7, 200);
+      } else this.sfx.deny();
     }
-    if (this.input.consumeMelee() && controlsEnabled && this.player.alive) {
+    if (this.input.consumeMelee(canAct && this.whip.cooldownLeft <= 0) && canAct) {
       if (this.whip.tryStrike(this.stats)) this.sfx.whip();
     }
     this.player.whipPose = this.whip.pose;
@@ -766,6 +841,14 @@ class Game {
       });
     }
     if (GOD) this.player.hp = this.player.stats.maxHp;
+    // Reticle: shows where the guns point and what the assist has picked.
+    this.reticle.group.visible = canAct && playing;
+    if (this.reticle.group.visible) {
+      const mx = this.player.pos.x + 0.25;
+      const my = this.player.y + 0.4;
+      const t = this.aimAssist(mx, my, this.player.pos.z);
+      this.reticle.update(dt, mx, my, t, this.aimTarget?.radius ?? 1);
+    }
 
     if (playing) {
       this.enemies.update(
@@ -782,13 +865,28 @@ class Game {
       this.updateMines(dt);
       this.ordnance.update(dt, this.player.x, this.player.y, this.player.z, this.ordnanceCtx());
     }
+    if (!playing) {
+      const q = this.player.pos;
+      q.x += (0 - q.x) * Math.min(1, dt * 2);
+      q.y += (3.1 - q.y) * Math.min(1, dt * 2);
+    }
     const p = this.player.pos;
-    const treeDmg = this.props.update(dt, rail, globalUniforms.uScroll.value, p.x, p.y, p.z, this.foliage, playing && this.player.vulnerable());
+    const treeDmg = this.props.update(dt, rail, globalUniforms.uScroll.value, p.x, p.y, p.z, this.foliage, this.plants, playing && this.player.vulnerable());
     if (treeDmg > 0) {
+      this.shake = Math.max(this.shake, 0.5);
       this.player.takeDamage(treeDmg);
       this.player.vel.x *= -0.6;
     }
-    if (!playing || this.state === 'warp') this.director?.update(dt, 0, this.spawner, false);
+    if (this.state === 'clear' || this.state === 'warp' || !playing) this.buildArena(dt);
+    this.shards.update(dt, rail, time, this.player.x, this.player.y, this.player.z, playing && this.player.alive, this.particles, this.batch);
+    if (this.props.nearMiss) {
+      this.props.nearMiss = false;
+      if (playing && this.player.alive && this.state !== 'warp') {
+        this.score += Math.round(50 * this.stats.scoreMul);
+        this.sfx.nearMiss();
+        this.popup(this.player.x, this.player.y + 1.4, this.player.z, this.story ? 'WHOOSH!' : 'CLOSE +50', '');
+      }
+    }
 
     this.particles.update(dt, rail);
     this.arcs.update(dt);
@@ -801,7 +899,6 @@ class Game {
     sw.wingL.end();
     sw.wingR.end();
     sw.leaper.end();
-    sw.segment.end();
 
     this.updateCamera(dt);
     this.updateEffects(dt);
@@ -813,25 +910,26 @@ class Game {
     switch (this.state) {
       case 'sector': {
         this.sectorTime += dt;
-        const dur = QUICK ? 10 : SECTOR_DURATION;
-        this.director!.update(dt, this.sectorTime, this.spawner, true);
+        const dur = this.sectorLength;
+        this.director!.update(dt, this.sectorTime, this.spawner, true, this.ctx.railSpeed);
         if (this.sectorTime >= dur) {
           this.setState('bossIntro');
-          this.showBanner('WARNING', 'APEX BEAST APPROACHING', true);
+          if (this.story) this.showBanner('LOOK OUT!', 'A GIANT BEAST IS COMING');
+          else this.showBanner('WARNING', 'APEX BEAST APPROACHING', true);
           this.sfx.alarm();
           this.music.setMode('boss');
         }
         break;
       }
       case 'bossIntro':
-        this.director!.update(dt, this.sectorTime, this.spawner, false);
+        this.director!.update(dt, this.sectorTime, this.spawner, false, this.ctx.railSpeed, false);
         if (this.stateT > 3.2) {
           this.spawnBoss();
           this.setState('boss');
         }
         break;
       case 'boss':
-        this.director!.update(dt, this.sectorTime, this.spawner, false);
+        this.buildArena(dt);
         break;
       case 'clear':
         if (this.stateT > 0.6 && this.stateT - dt <= 0.6) this.showBanner('SECTOR CLEAR', `+${Math.round(60 * this.sector * (this.node?.rewardMul ?? 1))} CHRONOCORES BANKED`);
@@ -871,17 +969,43 @@ class Game {
 
   private updateCamera(dt: number): void {
     const cam = this.engine.camera;
+    this.shake = Math.max(0, this.shake - dt * 2.5);
+    if (!PLAY_STATES.has(this.state)) {
+      this.menuCamera(dt);
+      return;
+    }
     // Non-linear horizontal lag: lerp(cam.x, player.x * 0.18, 0.08) per 60Hz frame.
     const k = 1 - Math.pow(1 - 0.08, dt * 60);
     const targetX = this.player.pos.x * 0.18;
     const baseX = cam.userData.baseX ?? CAMERA_POS.x;
     const nx = baseX + (targetX - baseX) * k;
     cam.userData.baseX = nx;
-    this.shake = Math.max(0, this.shake - dt * 2.5);
-    const s = this.shake * this.shake * 0.35;
-    cam.position.set(nx + (Math.random() - 0.5) * s, CAMERA_POS.y + (Math.random() - 0.5) * s, CAMERA_POS.z);
+    const s = this.shake * this.shake * 0.35 * this.meta.profile.settings.shake;
+    cam.position.set(nx + (Math.random() - 0.5) * s, CAMERA_POS.y + (this.player.pos.y - 3) * 0.05 + (Math.random() - 0.5) * s, CAMERA_POS.z);
     this.camLook.copy(CAMERA_TARGET);
     cam.lookAt(this.camLook);
+    // Lean into turns; widen on evades and warps.
+    this.camRoll += (this.player.vel.x * 0.0032 - this.camRoll) * Math.min(1, dt * 5);
+    cam.rotateZ(-this.camRoll);
+    this.engine.setFovKick(this.player.dashKick * 5 + (this.railBoost - 1) * 4);
+  }
+
+  private menuT = 0;
+  /** Menus: a slow drifting shot alongside the Harrier in flight. */
+  private menuCamera(dt: number): void {
+    this.menuT += dt;
+    const cam = this.engine.camera;
+    const p = this.player.pos;
+    const a = 0.62 + Math.sin(this.menuT * 0.11) * 0.16;
+    const wide = window.innerWidth / window.innerHeight > 1.25;
+    const r = wide ? 5.6 : 7;
+    cam.position.set(p.x + Math.sin(a) * r, p.y + 1.15 + Math.sin(this.menuT * 0.17) * 0.25, p.z + Math.cos(a) * r);
+    // Frame her to the right of the menu column.
+    this.camLook.set(p.x - (wide ? 1.55 : 0), p.y + 0.95, p.z - 1.2);
+    cam.lookAt(this.camLook);
+    cam.userData.baseX = 0;
+    this.camRoll = 0;
+    this.engine.setFovKick(0);
   }
 
   private updateEffects(dt: number): void {
@@ -921,21 +1045,26 @@ class Game {
     $('#whip-fill').style.transform = `scaleX(${whipReady})`;
     $('#whip-row').classList.toggle('ready', whipReady >= 1);
     this.input.setMeleeButton(whipReady);
+    this.hud.classList.toggle('low', !this.story && p.hp / s.maxHp < 0.3);
     const hp = Math.ceil(p.hp);
     if (hp !== this.lastHud.hp) {
       this.lastHud.hp = hp;
-      $('#hp-num').textContent = String(hp);
+      $('#hp-num').textContent = this.story ? '♥' : String(hp);
     }
     if (this.score !== this.lastHud.score) {
       this.lastHud.score = this.score;
       $('#hud-score').textContent = this.score.toLocaleString('en-US');
+    }
+    if (this.shardCount !== this.lastHud.shards) {
+      this.lastHud.shards = this.shardCount;
+      $('#hud-shards').textContent = String(this.shardCount);
     }
     const mult = `×${s.scoreMul.toFixed(2)}`;
     if (mult !== this.lastHud.mult) {
       this.lastHud.mult = mult;
       $('#hud-mult').textContent = mult;
     }
-    const dur = QUICK ? 10 : SECTOR_DURATION;
+    const dur = this.sectorLength;
     const remaining = this.state === 'sector' ? Math.ceil(dur - this.sectorTime) : 0;
     if (remaining !== this.lastHud.time) {
       this.lastHud.time = remaining;
@@ -968,6 +1097,7 @@ class Game {
   // =========================================================================
   private showScreen(html: string): void {
     this.screens.innerHTML = `<div class="screen">${html}</div>`;
+    this.screens.classList.toggle('title', this.state === 'title' && !this.paused);
     this.screens.classList.add('on');
     this.input.menuMode = true;
     this.input.setTouchVisible(false);
@@ -984,7 +1114,7 @@ class Game {
     let nav = this.input.consumeNav();
     while (nav) {
       if (this.screens.classList.contains('on')) {
-        const items = Array.from(this.screens.querySelectorAll<HTMLElement>('.btn:not([disabled]), .card'));
+        const items = Array.from(this.screens.querySelectorAll<HTMLElement>('.btn:not([disabled]), .card, .opt, .mode'));
         const idx = items.indexOf(document.activeElement as HTMLElement);
         if (nav === 'confirm') {
           (document.activeElement as HTMLElement | null)?.click();
@@ -1025,11 +1155,55 @@ class Game {
   }
 
   private settingsRow(): string {
+    return `<div class="row"><button class="btn" data-action="settings">Settings</button></div>`;
+  }
+
+  private showSettings(): void {
     const s = this.meta.profile.settings;
-    return `<div class="row">
-      <button class="btn" data-action="toggle" data-arg="music">Music ${s.music > 0 ? 'On' : 'Off'}</button>
-      <button class="btn" data-action="toggle" data-arg="sfx">SFX ${s.sfx > 0 ? 'On' : 'Off'}</button>
-    </div>`;
+    const pct = (v: number) => `${Math.round(v * 100)}%`;
+    const onOff = (v: boolean) => (v ? 'On' : 'Off');
+    const row = (key: keyof Settings, label: string, note: string, value: string) =>
+      `<button class="opt" data-action="set" data-arg="${key}"><span><b>${label}</b><small>${note}</small></span><em>${value}</em></button>`;
+    this.menuReturn = () => this.onAction('settings-done', '');
+    this.showScreen(`
+      <h3>SETTINGS</h3>
+      <div class="opts">
+        ${row('music', 'Music', 'Volume', s.music > 0 ? pct(s.music) : 'Off')}
+        ${row('sfx', 'Sound effects', 'Volume', s.sfx > 0 ? pct(s.sfx) : 'Off')}
+        ${row('autoFire', 'Auto-fire', 'Keep shooting without holding the button', onOff(s.autoFire))}
+        ${row('sensitivity', 'Stick sensitivity', 'Controller and touch stick', pct(s.sensitivity))}
+        ${row('invertY', 'Invert up / down', 'Controller and touch stick', onOff(s.invertY))}
+        ${row('mouseSteer', 'Mouse steering', 'Fly toward the mouse pointer', onOff(s.mouseSteer))}
+        ${row('rumble', 'Vibration', 'Controller and phone', onOff(s.rumble))}
+        ${row('shake', 'Screen shake', 'Turn down for comfort', s.shake > 0 ? pct(s.shake) : 'Off')}
+      </div>
+      <div class="row"><button class="btn primary" data-action="settings-done">Done</button></div>`);
+  }
+
+  /** Steps a setting to its next value and applies it. */
+  private cycleSetting(key: keyof Settings): void {
+    const s = this.meta.profile.settings;
+    const next = (vals: number[], v: number) => vals[(vals.findIndex((q) => Math.abs(q - v) < 0.01) + 1) % vals.length];
+    switch (key) {
+      case 'music':
+        s.music = next([0, 0.3, 0.6, 1], s.music);
+        break;
+      case 'sfx':
+        s.sfx = next([0, 0.4, 0.8, 1], s.sfx);
+        break;
+      case 'sensitivity':
+        s.sensitivity = next([0.75, 1, 1.25, 1.5], s.sensitivity);
+        break;
+      case 'shake':
+        s.shake = next([0, 0.5, 1], s.shake);
+        break;
+      default:
+        s[key] = !s[key];
+    }
+    this.meta.save();
+    this.applySettings();
+    this.sfx.click();
+    if (key === 'rumble') this.input.rumble(0.6, 150);
   }
 
   private helpHtml(): string {
@@ -1052,12 +1226,15 @@ class Game {
   private applySettings(): void {
     const s = this.meta.profile.settings;
     this.sfx.setVolumes(s.music, s.sfx);
+    const playingStory = this.story && this.state !== 'title';
+    this.input.options = { sensitivity: s.sensitivity, invertY: s.invertY, autoFire: s.autoFire || playingStory, rumble: s.rumble, mouseSteer: s.mouseSteer };
   }
 
   private showTitle(): void {
     this.setState('title');
     this.applyBiome(BIOMES.ocean);
     this.applyPalette(PALETTES[0]);
+    this.story = false;
     this.ctx.fx = resolveModifiers([]);
     this.music.setMode('title');
     this.menuReturn = null;
@@ -1078,13 +1255,17 @@ class Game {
     this.showScreen(`
       <h1 class="logo">NEBULA<br/><span>HARRIER</span></h1>
       <div class="tag">JETPACK ISLAND ADVENTURE</div>
+      <div class="modes" role="group" aria-label="Game mode">
+        <button class="mode ${prof.settings.story ? '' : 'sel'}" data-action="mode" data-arg="adventure"><b>Adventure</b><small>The full challenge</small></button>
+        <button class="mode ${prof.settings.story ? 'sel' : ''}" data-action="mode" data-arg="story"><b>Story</b><small>You can’t lose. For younger players</small></button>
+      </div>
       <div class="cores">◆ ${prof.chronocores.toLocaleString('en-US')} CHRONOCORES · BEST ${prof.best_score.toLocaleString('en-US')}</div>
       <div class="cards" style="margin-top:14px">${archCards}</div>
       <div class="row">
-        <button class="btn primary" data-action="launch" autofocus>Launch</button>
+        <button class="btn primary" data-action="launch" autofocus>${prof.settings.story ? 'Let’s fly!' : 'Launch'}</button>
         <button class="btn" data-action="shop">Meta Shop</button>
+        <button class="btn" data-action="settings">Settings</button>
       </div>
-      ${this.settingsRow()}
       ${this.helpHtml()}`);
   }
 
@@ -1093,6 +1274,19 @@ class Game {
     this.menuReturn = null;
     const nodes = generateNodeChoices(this.sector, this.runSeed, this.visited);
     this.pendingNodes = nodes;
+    if (this.story) {
+      const seen = new Set<string>();
+      const picks = nodes
+        .map((n, i) => ({ n, i }))
+        .filter(({ n }) => !seen.has(n.biome.id) && seen.add(n.biome.id));
+      this.showScreen(`
+        <h3>WHERE SHALL WE FLY?</h3>
+        <div class="sub">ISLAND ${this.sector} OF ${SECTOR_COUNT}</div>
+        <div class="cards">${picks
+          .map(({ n, i }) => `<button class="card big" data-action="node" data-arg="${i}"><div class="name">${n.biome.name}</div><div class="desc">${n.biome.blurb}</div><div class="meta">GO!</div></button>`)
+          .join('')}</div>`);
+      return;
+    }
     const cards = nodes
       .map((n, i) => {
         const sw = `<span class="swatch" style="background:#${n.palette.a.toString(16).padStart(6, '0')}"></span>`;
@@ -1143,8 +1337,8 @@ class Game {
       })
       .join('');
     this.showScreen(`
-      <h3>BOON DRAFT</h3>
-      <div class="sub">SELECT ONE AUGMENT · HEALTH RESTORED 25%</div>
+      <h3>${this.story ? 'PICK A PRESENT!' : 'BOON DRAFT'}</h3>
+      <div class="sub">${this.story ? 'IT MAKES YOU STRONGER' : 'SELECT ONE AUGMENT · HEALTH RESTORED 25%'}</div>
       <div class="cards">${cards}</div>`);
   }
 
@@ -1160,11 +1354,12 @@ class Game {
   private showRunSummary(victory: boolean, cores: number, best: boolean): void {
     this.menuReturn = () => this.showTitle();
     this.showScreen(`
-      <h3>${victory ? 'ISLAND LIBERATED' : 'HARRIER DOWN'}</h3>
-      <div class="sub">${victory ? 'ALL FIVE SECTORS CLEARED' : `FELL IN SECTOR ${this.sector}`}${best ? ' · NEW BEST' : ''}</div>
+      <h3>${this.story ? (victory ? 'YOU SAVED THE ISLAND!' : 'GREAT FLYING!') : victory ? 'ISLAND LIBERATED' : 'HARRIER DOWN'}</h3>
+      <div class="sub">${this.story ? 'WELL DONE, CAPTAIN' : victory ? 'ALL FIVE SECTORS CLEARED' : `FELL IN SECTOR ${this.sector}`}${best ? ' · NEW BEST' : ''}</div>
       <div class="tally">
         SCORE <b>${this.score.toLocaleString('en-US')}</b><br/>
-        KILLS <b>${this.kills}</b><br/>
+        ${this.story ? 'BEASTS BEATEN' : 'KILLS'} <b>${this.kills}</b><br/>
+        SHARDS <b>${this.shardCount}</b><br/>
         ${this.bestCombo >= 2 ? `BEST COMBO <b>${this.bestCombo}×</b><br/>` : ''}
         ${this.comboCoresEarned > 0 ? `COMBO CORES <b>+${this.comboCoresEarned}</b><br/>` : ''}
         SECTORS CLEARED <b>${this.sectorsCleared}</b><br/>
@@ -1172,7 +1367,8 @@ class Game {
         CHRONOCORES EARNED <b>+${cores}</b>
       </div>
       <div class="row">
-        <button class="btn primary" data-action="shop" autofocus>Meta Shop</button>
+        <button class="btn primary" data-action="launch" autofocus>${this.story ? 'Fly again!' : 'Fly again'}</button>
+        <button class="btn" data-action="shop">Meta Shop</button>
         <button class="btn" data-action="title">Title</button>
       </div>`);
   }
@@ -1284,22 +1480,56 @@ class Game {
         this.clearField();
         this.endRun(false);
         break;
-      case 'toggle': {
-        const s = prof.settings;
-        if (arg === 'music') s.music = s.music > 0 ? 0 : 0.6;
-        if (arg === 'sfx') s.sfx = s.sfx > 0 ? 0 : 0.8;
+      case 'mode':
+        prof.settings.story = arg === 'story';
         this.meta.save();
-        this.applySettings();
+        this.sfx.click(true);
+        this.showTitle();
+        this.screens.querySelector<HTMLElement>('.mode.sel')?.focus({ preventScroll: true });
+        break;
+      case 'settings':
         this.sfx.click();
-        const btn = this.screens.querySelector<HTMLElement>(`[data-action="toggle"][data-arg="${arg}"]`);
-        if (btn) {
-          const label = arg === 'music' ? `Music ${s.music > 0 ? 'On' : 'Off'}` : `SFX ${s.sfx > 0 ? 'On' : 'Off'}`;
-          btn.textContent = label;
-        }
+        this.showSettings();
+        break;
+      case 'settings-done':
+        this.sfx.click();
+        if (this.paused) this.setPaused(true);
+        else this.showTitle();
+        break;
+      case 'set': {
+        this.cycleSetting(arg as keyof Settings);
+        this.showSettings();
+        this.screens.querySelector<HTMLElement>(`[data-arg="${arg}"]`)?.focus({ preventScroll: true });
         break;
       }
     }
   }
 }
 
-new Game();
+/** Loads the sculpts and surfaces behind a progress bar, then starts the game. */
+async function boot(): Promise<void> {
+  const el = $('#loading');
+  const bar = $('#loading-fill');
+  const parts = { models: 0, surfaces: 0 };
+  const show = () => (bar.style.transform = `scaleX(${0.04 + 0.86 * (parts.models * 0.6 + parts.surfaces * 0.4)})`);
+  show();
+  try {
+    await Promise.all([
+      loadSculpts((f) => ((parts.models = f), show())),
+      loadSurfaces(window.matchMedia('(pointer: coarse)').matches ? 4 : 8, (f) => ((parts.surfaces = f), show())),
+    ]);
+    // Let the full bar paint before shader compilation blocks the page.
+    $('#loading-text').textContent = 'Warming the jets';
+    bar.style.transform = 'scaleX(0.95)';
+    await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 30)));
+    new Game();
+    el.classList.add('done');
+    setTimeout(() => el.remove(), 900);
+  } catch (e) {
+    console.error('[boot]', e);
+    el.classList.add('failed');
+    $('#loading-text').innerHTML = 'The island could not be loaded. Check your connection. <button class="btn" onclick="location.reload()">Try again</button>';
+  }
+}
+
+void boot();

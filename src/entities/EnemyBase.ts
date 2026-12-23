@@ -10,7 +10,6 @@ export interface SwarmWriters {
   wingL: InstanceWriter;
   wingR: InstanceWriter;
   leaper: InstanceWriter;
-  segment: InstanceWriter;
 }
 
 /** Everything an enemy may read or drive during its update. */

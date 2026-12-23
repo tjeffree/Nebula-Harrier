@@ -6,18 +6,18 @@ import {
   createBeastBossModel,
   createIdolModel,
   createMammothModel,
-  createSerpentHeadModel,
+  createSerpentModel,
   createStalkModel,
   type BeastBossModel,
   type IdolModel,
   type MammothModel,
-  type SerpentHeadModel,
+  type SerpentModel,
   type StalkModel,
 } from '../procgen/BeastModels';
 import type { PropMeshes } from '../procgen/PropModels';
-import { ENEMY_COST, type BossKind, type PropKind } from '../procgen/SectorBuilder';
+import { ENEMY_COST, STORY, type BossKind, type PropKind } from '../procgen/SectorBuilder';
 import { globalUniforms, terrainY } from '../procgen/Shaders';
-import type { SurfaceMaterial } from '../procgen/Shaders';
+import type { SculptMaterial } from '../procgen/Sculpts';
 import { Enemy, hermite, type GameContext } from './EnemyBase';
 import { segPointDist2 } from './ProjectileSystem';
 
@@ -32,6 +32,7 @@ const _p = new THREE.Vector3();
 const _m = new THREE.Matrix4();
 const _m2 = new THREE.Matrix4();
 const _m3 = new THREE.Matrix4();
+const _q2 = new THREE.Quaternion();
 
 /** Ground height under a point at the current scroll (0 = sea surface). */
 const groundAt = (x: number, z: number) => terrainY(x, z, globalUniforms.uScroll.value);
@@ -41,7 +42,7 @@ function flashed(c: THREE.Color, fl: number, band = 1): [number, number, number]
   return [c.r * band + (1 - c.r * band) * fl, c.g * band + (1 - c.g * band) * fl, c.b * band + (1 - c.b * band) * fl];
 }
 
-function setFlash(mats: readonly SurfaceMaterial[], v: number): void {
+function setFlash(mats: readonly SculptMaterial[], v: number): void {
   for (const m of mats) m.uniforms.uFlash.value = v;
 }
 
@@ -235,7 +236,7 @@ export class Serpent extends Enemy {
   static readonly SEGS = 10;
   static readonly SPACING = 1.55;
   private readonly segs: THREE.Vector3[] = [];
-  private readonly model: SerpentHeadModel;
+  private readonly model: SerpentModel;
   private readonly target = new THREE.Vector3();
   private readonly prev = new THREE.Vector3();
   private readonly quat = new THREE.Quaternion();
@@ -252,10 +253,10 @@ export class Serpent extends Enemy {
   ) {
     super('serpent', 18 * ctx.fx.hpMul, 1.3, 600, ENEMY_COST.serpent);
     this.contactDamage = 22;
-    this.model = createSerpentHeadModel(ctx.biome.hide, ctx.biome.marking, aquatic);
+    this.model = createSerpentModel(ctx.biome.hide, ctx.biome.marking, aquatic);
     this.pos.set(ax * 1.6, aquatic ? -5 : 12, -175);
     for (let i = 0; i < Serpent.SEGS; i++) this.segs.push(new THREE.Vector3(this.pos.x, this.pos.y, this.pos.z - i * Serpent.SPACING));
-    ctx.scene.add(this.model.root);
+    ctx.scene.add(this.model.head.root, this.model.body.root);
   }
 
   update(dt: number, ctx: GameContext): void {
@@ -279,7 +280,7 @@ export class Serpent extends Enemy {
     if (this.fireT <= 0 && !this.leaving && this.pos.y > 1.2 && this.pos.z > -70 && ctx.player.alive) {
       this.fireT = 2.2;
       this.jaw = 1;
-      this.model.mouth.getWorldPosition(_p);
+      this.model.head.mouth.getWorldPosition(_p);
       for (let i = -1; i <= 1; i++) this.fireAt(ctx, _p, 26, 0.5, { color: 0xffd04a, size: 1.1 }, i * 0.18);
       ctx.sfx.enemyShot(0.8);
     }
@@ -305,22 +306,12 @@ export class Serpent extends Enemy {
     _q.setFromUnitVectors(FWD, _d);
     this.quat.slerp(_q, Math.min(1, dt * 6));
     const m = this.model;
-    m.root.position.copy(this.pos);
-    m.root.quaternion.copy(this.quat);
-    m.root.scale.setScalar(1.05);
-    m.jaw.rotation.x = this.jaw * 0.55;
+    m.head.root.position.copy(this.pos);
+    m.head.root.quaternion.copy(this.quat);
+    m.head.root.scale.setScalar(1.05);
+    m.head.jaw.rotation.x = this.jaw * 0.6 + 0.04 + Math.sin(t * 2.3) * 0.03;
+    m.body.pose(this.segs);
     setFlash(m.materials, this.flash);
-
-    const c = ctx.accentColor;
-    const [r, g, b] = flashed(c, this.flash);
-    for (let i = 1; i < Serpent.SEGS; i++) {
-      _d.subVectors(this.segs[i - 1], this.segs[i]);
-      if (_d.lengthSq() < 1e-6) _d.copy(FWD);
-      _q.setFromUnitVectors(FWD, _d.normalize());
-      const sc = 1.05 - i * 0.055;
-      _m.compose(this.segs[i], _q, _s.setScalar(sc));
-      ctx.swarm.segment.writeMatrix(_m, r, g, b);
-    }
   }
 
   override sweepHit(ax: number, ay: number, az: number, bx: number, by: number, bz: number, r: number): boolean {
@@ -360,7 +351,7 @@ export class Serpent extends Enemy {
   }
 
   dispose(ctx: GameContext): void {
-    ctx.scene.remove(this.model.root);
+    ctx.scene.remove(this.model.head.root, this.model.body.root);
     for (const m of this.model.materials) m.dispose();
   }
 }
@@ -384,7 +375,7 @@ export class HydraStalk extends Enemy {
 
   constructor(ctx: GameContext, x: number, anchorZ: number) {
     super('stalk', 14 * ctx.fx.hpMul, 1.3, 350, ENEMY_COST.stalk);
-    this.model = createStalkModel(ctx.biome.hide, ctx.biome.marking);
+    this.model = createStalkModel(ctx.biome.hide, ctx.biome.marking, ctx.biome.groundB);
     this.pos.set(x, 0, -175);
     this.anchorZ = anchorZ;
     this.hitPts = [0, 1, 2, 3, 4].map(() => new THREE.Vector3());
@@ -474,9 +465,9 @@ export class HydraStalk extends Enemy {
     for (let i = 1; i < 5; i++) m.neck[i].getWorldPosition(this.hitPts[i]);
     const charging = this.state === 'charge' ? 0.5 + 0.5 * Math.sin(this.stateT * 40) : 0;
     m.head.jaw.rotation.x = this.state === 'sweep' ? 0.6 : this.state === 'charge' ? 0.3 : 0.05;
-    const [hide, marking, glow, bone] = m.materials;
-    setFlash([hide, marking, bone], this.flash);
-    glow.uniforms.uFlash.value = Math.max(this.flash, charging);
+    setFlash(m.materials, this.flash);
+    // The eyes and maw blaze as it gathers a shot.
+    m.headMat.uniforms.uGlow.value = 5 + charging * 14;
     this.pos.y = this.hitPts[0].y;
   }
 
@@ -507,7 +498,6 @@ export class HydraStalk extends Enemy {
 // hurling tusk-volleys, then charges down the lane. Bony armour (tusks, brow,
 // shoulder plates) must be broken before its hide takes full damage.
 // ===========================================================================
-const MAMMOTH_ANCHORS = [new THREE.Vector3(-0.85, -1.4, 2.2), new THREE.Vector3(0.85, -1.4, 2.2), new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
 const MAMMOTH_PART_R = [0.95, 0.95, 1.05, 1.1, 1.1];
 
 export class Mammoth extends Enemy {
@@ -623,18 +613,17 @@ export class Mammoth extends Enemy {
     m.head.rotation.x = -rear * 0.25;
     m.root.updateMatrixWorld();
     for (let i = 0; i < m.parts.length; i++) {
-      this.partPos[i].copy(MAMMOTH_ANCHORS[i]);
+      this.partPos[i].copy(m.partCentres[i]);
       m.parts[i].localToWorld(this.partPos[i]);
       this.partFlash[i] = Math.max(0, this.partFlash[i] - dt * 8);
       m.partMats[i].uniforms.uFlash.value = this.partFlash[i];
     }
     m.head.getWorldPosition(this.headPos);
     this.bodyPos.set(this.pos.x, this.pos.y + 3.7, this.pos.z);
-    const [hide, marking, glow, bone, fur] = m.materials;
-    setFlash([hide, marking, bone, fur], this.flash);
-    glow.uniforms.uFlash.value = this.flash;
+    setFlash(m.materials, this.flash);
+    // The great eye pulses once its armour is gone, and flares before a charge.
     const pulse = this.exposed ? 0.5 + 0.5 * Math.sin(ctx.time * 10) : 0;
-    m.eye.uniforms.uFlash.value = Math.max(this.flash, pulse * 0.6, this.state === 'rear' ? 0.8 : 0);
+    m.materials[0].uniforms.uGlow.value = 4 + pulse * 9 + (this.state === 'rear' ? 12 : 0);
   }
 
   private next(s: Mammoth['state']): void {
@@ -719,7 +708,7 @@ export abstract class Boss extends Enemy {
     ctx: GameContext,
     readonly title: string,
   ) {
-    const hp = 220 * Math.pow(ctx.sector, 1.15) * ctx.fx.hpMul;
+    const hp = ctx.fx.story ? 220 * Math.pow(ctx.sector, 0.5) * STORY.bossHpMul : 220 * Math.pow(ctx.sector, 0.9) * ctx.fx.hpMul;
     super('boss', hp, 4.2, 5000 * ctx.sector, 0);
     this.isBoss = true;
     this.contactDamage = 40;
@@ -849,8 +838,11 @@ export class BeastBoss extends Boss {
   private readonly segs: THREE.Vector3[] = [];
   private readonly segR: number[] = [];
   private readonly spacing: number[] = [];
+  /** Head followed by the body segments: the joints the skin hangs on. */
+  private readonly joints: THREE.Vector3[];
   private readonly look = new THREE.Vector3();
   private readonly aquatic: boolean;
+  private readonly winged: boolean;
 
   constructor(
     ctx: GameContext,
@@ -859,16 +851,17 @@ export class BeastBoss extends Boss {
   ) {
     super(ctx, title);
     this.aquatic = species === 'leviathan';
+    this.winged = species === 'wyvern' || species === 'firedrake';
     this.model = createBeastBossModel(species, ctx.biome.hide, ctx.biome.marking);
     this.pos.set(0, this.aquatic ? -6 : 9, -215);
-    ctx.scene.add(this.model.head.root);
+    this.joints = [this.pos];
+    ctx.scene.add(this.model.head.root, this.model.body.root);
     for (let i = 0; i < BOSS_SEGMENTS; i++) {
-      const g = this.model.segments[i];
-      const sc = g.scale.x;
+      const sc = 1 - (i / BOSS_SEGMENTS) * 0.55;
       this.segs.push(new THREE.Vector3(0, this.pos.y, this.pos.z - 4 - i * 3));
+      this.joints.push(this.segs[i]);
       this.segR.push(this.model.segRadius * sc);
       this.spacing.push(this.model.segRadius * 1.55 * (i === 0 ? 1.6 : sc));
-      ctx.scene.add(g);
     }
   }
 
@@ -877,9 +870,9 @@ export class BeastBoss extends Boss {
     const sp = this.speed;
     const prevY = this.pos.y;
     if (this.entering) {
-      this.pos.z += (-44 - this.pos.z) * Math.min(1, dt * 1.0);
+      this.pos.z += (-32 - this.pos.z) * Math.min(1, dt * 1.0);
       this.pos.y += (6 - this.pos.y) * Math.min(1, dt * (this.aquatic ? 0.7 : 1.1));
-      if (this.pos.z > -46) {
+      if (this.pos.z > -34) {
         this.entering = false;
         this.active = true;
         ctx.sfx.roar(2);
@@ -887,7 +880,7 @@ export class BeastBoss extends Boss {
     } else {
       this.pos.x = Math.sin(this.t * 0.45 * sp) * 7;
       this.pos.y = 6 + Math.sin(this.t * 0.9 * sp) * 1.8;
-      this.pos.z = -44 + Math.sin(this.t * 0.3) * 3;
+      this.pos.z = -32 + Math.sin(this.t * 0.3) * 3;
     }
     if (this.aquatic && (prevY < 0) !== (this.pos.y < 0)) splash(ctx, this.pos.x, this.pos.z, 3);
 
@@ -900,11 +893,21 @@ export class BeastBoss extends Boss {
       const prev = i === 0 ? head : this.segs[i - 1];
       const cur = this.segs[i];
       const n = i + 1;
-      _p.set(
-        head.x + Math.sin(this.t * 0.9 - n * 0.5) * (1.5 + n * 0.85),
-        this.aquatic ? head.y - 2 - n * 0.25 + Math.sin(this.t * 1.3 - n * 0.55) * 4.5 : head.y + Math.cos(this.t * 0.7 - n * 0.42) * (0.8 + n * 0.3) - n * 0.12,
-        head.z - n * 1.1,
-      );
+      if (this.winged) {
+        // Flyers trail a long, slowly lashing tail below open wings.
+        _p.set(
+          head.x + Math.sin(this.t * 0.8 - n * 0.34) * n * 0.62,
+          head.y - 0.6 - n * 0.16 + Math.sin(this.t * 1.1 - n * 0.4) * n * 0.2,
+          head.z - n * 2.3,
+        );
+      } else {
+        // Coils sweep out to either side, spaced so the body never bunches up.
+        _p.set(
+          head.x + Math.sin(this.t * 0.7 - n * 0.36) * (1.2 + n * 1.25),
+          this.aquatic ? head.y - 2.5 - n * 0.2 + Math.sin(this.t * 1.1 - n * 0.6) * 5 : head.y - 0.4 + Math.cos(this.t * 0.6 - n * 0.36) * (0.8 + n * 0.32) - n * 0.08,
+          head.z - n * 1.5,
+        );
+      }
       cur.lerp(_p, k);
       _d.subVectors(cur, prev);
       const len = _d.length();
@@ -917,13 +920,17 @@ export class BeastBoss extends Boss {
     const p = ctx.player.pos;
     this.look.set(head.x * 0.5 + p.x * 0.5, p.y + 1, p.z + 10);
     m.head.root.lookAt(this.look);
-    m.head.jaw.rotation.x = this.open * 0.6 + 0.05;
-    for (let i = 0; i < BOSS_SEGMENTS; i++) {
-      const g = m.segments[i];
-      g.position.copy(this.segs[i]);
-      g.lookAt(i === 0 ? head : this.segs[i - 1]);
+    m.head.jaw.rotation.x = this.open * 0.62 + 0.06 + Math.sin(this.t * 1.9) * 0.03;
+    for (const mat of m.materials) mat.uniforms.uGlow.value = 5 + this.open * 6 + (this.phase - 1) * 2;
+    m.body.pose(this.joints);
+    // Wings: a slow, heavy beat with the tips trailing the shoulders.
+    const beat = this.t * 3.4;
+    for (let w = 0; w < m.wings.length; w++) {
+      const side = w === 0 ? -1 : 1;
+      m.wings[w].rotation.z = side * (Math.sin(beat) * 0.5 + 0.22);
+      m.wingTips[w].rotation.z = side * (Math.sin(beat - 1.0) * 0.42 + 0.05);
+      m.wings[w].rotation.y = side * Math.cos(beat) * 0.12;
     }
-    for (let w = 0; w < m.wings.length; w++) m.wings[w].rotation.z = (w === 0 ? -1 : 1) * (Math.sin(this.t * 3.2) * 0.55 + 0.15);
     for (let l = 0; l < m.legs.length; l++) m.legs[l].rotation.x = Math.sin(this.t * 7 + l * 0.9) * 0.45;
     m.head.root.updateMatrixWorld();
     m.head.mouth.getWorldPosition(this.muzzle);
@@ -964,8 +971,7 @@ export class BeastBoss extends Boss {
   }
 
   dispose(ctx: GameContext): void {
-    ctx.scene.remove(this.model.head.root);
-    for (const g of this.model.segments) ctx.scene.remove(g);
+    ctx.scene.remove(this.model.head.root, this.model.body.root);
     for (const m of this.model.materials) m.dispose();
   }
 }
@@ -984,7 +990,6 @@ export class IdolBoss extends Boss {
   constructor(ctx: GameContext, title: string) {
     super(ctx, title);
     this.model = createIdolModel(ctx.biome.marking);
-    this.model.root.scale.setScalar(0.9);
     this.pos.set(0, 9, -220);
     this.runeHp = this.model.runes.map(() => this.maxHp * 0.07);
     this.runePos = this.model.runes.map(() => new THREE.Vector3());
@@ -1000,9 +1005,9 @@ export class IdolBoss extends Boss {
     this.t += dt;
     const sp = this.speed;
     if (this.entering) {
-      this.pos.z += (-46 - this.pos.z) * Math.min(1, dt * 0.9);
+      this.pos.z += (-36 - this.pos.z) * Math.min(1, dt * 0.9);
       this.pos.y += (6.5 - this.pos.y) * Math.min(1, dt * 0.9);
-      if (this.pos.z > -48) {
+      if (this.pos.z > -38) {
         this.entering = false;
         this.active = true;
         ctx.sfx.roar(2.2);
@@ -1010,7 +1015,7 @@ export class IdolBoss extends Boss {
     } else {
       this.pos.x = Math.sin(this.t * 0.4 * sp) * 6.5;
       this.pos.y = 6.5 + Math.sin(this.t * 0.75 * sp) * 1.4;
-      this.pos.z = -46 + Math.sin(this.t * 0.27) * 3;
+      this.pos.z = -36 + Math.sin(this.t * 0.27) * 3;
     }
     const m = this.model;
     m.root.position.copy(this.pos);
@@ -1019,7 +1024,7 @@ export class IdolBoss extends Boss {
     m.orbit.rotation.z += dt * 0.55 * sp;
     m.jaw.rotation.x = this.open * 0.35;
     for (let i = 0; i < m.runes.length; i++) m.runes[i].rotation.z = -m.orbit.rotation.z;
-    for (let i = 0; i < m.cracks.length; i++) m.cracks[i].visible = this.phase >= 2 + (i >= 2 ? 1 : 0);
+    for (let i = 0; i < m.cracks.length; i++) m.cracks[i].visible = this.phase >= 2 + i;
     m.root.updateMatrixWorld();
     this.volleyFrom.length = 0;
     for (let i = 0; i < m.runes.length; i++) {
@@ -1031,7 +1036,7 @@ export class IdolBoss extends Boss {
     m.mouth.getWorldPosition(this.muzzle);
     const fl = this.flashLevel;
     for (const mat of m.materials) mat.uniforms.uFlash.value = fl;
-    m.eyes.uniforms.uFlash.value = Math.max(fl, this.open * 0.6);
+    m.stoneMat.uniforms.uGlow.value = 4 + this.open * 10 + (this.phase - 1) * 2;
     this.think(dt, ctx);
   }
 
@@ -1090,6 +1095,7 @@ export class IdolBoss extends Boss {
 // ===========================================================================
 interface PropItem {
   kind: PropMeshes;
+  variant: number;
   x: number;
   z: number;
   s: number;
@@ -1101,12 +1107,14 @@ interface PropItem {
 export class PropField {
   private readonly items: PropItem[] = [];
   private readonly byKind = new Map<PropKind, PropMeshes>();
-  private readonly counts = new Map<PropMeshes, number>();
+  private readonly perKind = new Map<PropMeshes, number>();
   private readonly m = new THREE.Matrix4();
   private readonly q = new THREE.Quaternion();
   private readonly v = new THREE.Vector3();
   private readonly sc = new THREE.Vector3();
   private readonly c = new THREE.Color();
+  /** Set when the Harrier threads something closely; read and cleared by the game. */
+  nearMiss = false;
 
   constructor(readonly kinds: PropMeshes[]) {
     for (const k of kinds) this.byKind.set(k.kind, k);
@@ -1114,67 +1122,88 @@ export class PropField {
 
   /** Tints rock-type props with the biome's rock colour. */
   setRock(color: number): void {
-    for (const k of this.kinds) if (k.rockTint) (k.a.material as THREE.MeshStandardMaterial).color.set(color);
+    for (const k of this.kinds) {
+      if (k.rockTint) (k.variants[0].material as SculptMaterial).uniforms.uBase.value.set(color);
+    }
   }
 
-  spawn(kind: PropKind, x: number, scale: number): void {
+  spawn(kind: PropKind, x: number, scale: number, hue: number, z = -190): void {
     const k = this.byKind.get(kind)!;
-    if (this.items.length >= k.a.instanceMatrix.count) return;
-    this.items.push({ kind: k, x, z: -190, s: scale, hue: Math.random(), hit: false, wob: 0 });
+    const n = this.perKind.get(k) ?? 0;
+    if (n >= k.variants[0].instanceMatrix.count) return;
+    this.perKind.set(k, n + 1);
+    this.items.push({ kind: k, variant: Math.floor(hue * 97) % k.variants.length, x, z, s: scale, hue, hit: false, wob: 0 });
   }
 
   clear(): void {
     this.items.length = 0;
-    for (const k of this.kinds) {
-      k.a.count = k.b.count = 0;
-      k.a.visible = k.b.visible = false;
+    this.perKind.clear();
+    for (const k of this.kinds) for (const m of k.variants) {
+      m.count = 0;
+      m.visible = false;
     }
   }
 
+  /** Overlap with the solid part: > 0 is a hit, > -1.1 a near miss. */
+  private overlap(it: PropItem, px: number, py: number): number {
+    const k = it.kind;
+    const dx = Math.abs(px - it.x);
+    if (k.gate) {
+      const g = k.gate;
+      if (dx > g.outer * it.s) return -9;
+      // py is her feet: her head is about two units up.
+      return Math.max(dx - (g.halfW * it.s - 0.45), py + 2.1 - g.height * it.s);
+    }
+    if (k.hitW <= 0 || py > k.hitH * it.s) return -9;
+    return k.hitW * it.s + 0.45 - dx;
+  }
+
   /** Moves props with the rail; returns damage dealt to the player this frame. */
-  update(dt: number, railSpeed: number, scroll: number, px: number, py: number, pz: number, colors: readonly THREE.Color[], vulnerable: boolean): number {
+  update(dt: number, railSpeed: number, scroll: number, px: number, py: number, pz: number, accents: readonly THREE.Color[], plants: readonly THREE.Color[], vulnerable: boolean): number {
     let dmg = 0;
     for (let i = this.items.length - 1; i >= 0; i--) {
       const it = this.items[i];
       const prevZ = it.z;
       it.z += railSpeed * dt;
       it.wob = Math.max(0, it.wob - dt * 1.5);
-      if (it.z > 12) {
+      if (it.z > 14) {
+        this.perKind.set(it.kind, (this.perKind.get(it.kind) ?? 1) - 1);
         this.items.splice(i, 1);
         continue;
       }
-      const height = it.kind.hitH * it.s;
-      const w = it.kind.hitW * it.s;
-      if (!it.hit && vulnerable && prevZ < pz + 0.7 && it.z > pz - 0.7 && Math.abs(it.x - px) < w + 0.45 && py < height) {
-        it.hit = true;
-        it.wob = 1;
-        dmg += 25;
+      if (!it.hit && prevZ < pz + 0.7 && it.z > pz - 0.7) {
+        const o = this.overlap(it, px, py);
+        if (o > 0 && vulnerable) {
+          it.hit = true;
+          it.wob = 1;
+          dmg += 25;
+        } else if (o > -1.1 && prevZ < pz && it.z >= pz) this.nearMiss = true;
       }
     }
-    this.counts.clear();
+    for (const k of this.kinds) for (const m of k.variants) m.count = 0;
     for (const it of this.items) {
       const k = it.kind;
-      const n = this.counts.get(k) ?? 0;
-      const y = terrainY(it.x, it.z, scroll);
+      const mesh = k.variants[it.variant];
+      const y = terrainY(it.x, it.z, scroll) - k.sink * it.s;
       // Props don't sway; they shudder briefly when the Harrier clips one.
       const shudder = Math.sin(it.wob * 40) * it.wob * 0.04;
-      const yaw = k.facing ? (it.hue - 0.5) * 0.7 - it.x * 0.015 : it.hue * Math.PI * 2;
+      const yaw = k.facing === 'locked' ? 0 : k.facing === 'loose' ? (it.hue - 0.5) * 0.7 - it.x * 0.015 : it.hue * 61;
       this.q.setFromAxisAngle(UP, yaw).premultiply(_q.setFromAxisAngle(FWD, shudder));
-      this.m.compose(this.v.set(it.x, y, it.z), this.q, this.sc.setScalar(it.s));
-      k.a.setMatrixAt(n, this.m);
-      k.b.setMatrixAt(n, this.m);
-      if (k.tintB) k.b.setColorAt(n, this.c.copy(colors[Math.floor(it.hue * colors.length) % colors.length]));
-      else k.b.setColorAt(n, this.c.setRGB(0.85, 0.82, 0.76));
-      this.counts.set(k, n + 1);
+      // Growth leans a little and varies in girth, so repeats don't read as copies.
+      if (k.facing === 'free') this.q.premultiply(_q2.setFromAxisAngle(FWD, Math.sin(it.hue * 217) * 0.07));
+      const girth = k.gate ? 1 : 0.88 + 0.24 * ((it.hue * 13.7) % 1);
+      this.m.compose(this.v.set(it.x, y, it.z), this.q, this.sc.set(it.s * girth, it.s, it.s * girth));
+      const n = mesh.count++;
+      mesh.setMatrixAt(n, this.m);
+      const tone = 0.8 + 0.4 * ((it.hue * 29.3) % 1);
+      const colors = k.accent ? accents : plants;
+      mesh.setColorAt(n, this.c.copy(colors[Math.floor(it.hue * 53) % colors.length]).multiplyScalar(tone));
     }
-    for (const k of this.kinds) {
-      const n = this.counts.get(k) ?? 0;
-      k.a.count = k.b.count = n;
-      k.a.visible = k.b.visible = n > 0;
-      if (n === 0) continue;
-      k.a.instanceMatrix.needsUpdate = true;
-      k.b.instanceMatrix.needsUpdate = true;
-      if (k.b.instanceColor) k.b.instanceColor.needsUpdate = true;
+    for (const k of this.kinds) for (const m of k.variants) {
+      m.visible = m.count > 0;
+      if (!m.visible) continue;
+      m.instanceMatrix.needsUpdate = true;
+      m.instanceColor!.needsUpdate = true;
     }
     return dmg;
   }

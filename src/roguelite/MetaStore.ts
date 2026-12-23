@@ -9,6 +9,21 @@ export interface UpgradeEntry {
   scalar: number;
 }
 
+export interface Settings {
+  music: number;
+  sfx: number;
+  /** Analog sensitivity multiplier. */
+  sensitivity: number;
+  invertY: boolean;
+  autoFire: boolean;
+  rumble: boolean;
+  mouseSteer: boolean;
+  /** Screen shake strength, 0..1. */
+  shake: number;
+  /** Story mode: a gentle run that cannot be lost, for young or new players. */
+  story: boolean;
+}
+
 export interface MetaProfile {
   chronocores: number;
   upgrades: Record<UpgradeId, UpgradeEntry>;
@@ -16,7 +31,7 @@ export interface MetaProfile {
   selected_archetype: ArchetypeId;
   best_score: number;
   runs: number;
-  settings: { music: number; sfx: number; crt: boolean };
+  settings: Settings;
 }
 
 export const UPGRADE_INFO: Record<UpgradeId, { name: string; desc: string }> = {
@@ -43,7 +58,7 @@ function defaults(): MetaProfile {
     selected_archetype: 'STRIKER',
     best_score: 0,
     runs: 0,
-    settings: { music: 0.6, sfx: 0.8, crt: true },
+    settings: { music: 0.6, sfx: 0.8, sensitivity: 1, invertY: false, autoFire: false, rumble: true, mouseSteer: false, shake: 1, story: false },
   };
 }
 

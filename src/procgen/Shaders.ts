@@ -47,6 +47,13 @@ export const globalUniforms = {
   uRidge: { value: 1 },
   /** 0..1: the main island looming ahead on the horizon (sea stage). */
   uIsland: { value: 0 },
+  /** Photographed surfaces of the current biome: flats and exposed rock (colour, normal + roughness). */
+  uFlatC: { value: null as THREE.Texture | null },
+  uFlatN: { value: null as THREE.Texture | null },
+  uRockC: { value: null as THREE.Texture | null },
+  uRockN: { value: null as THREE.Texture | null },
+  /** How much of the scan's own hue survives the biome tint. */
+  uHue: { value: 0.6 },
 };
 
 /**
@@ -56,7 +63,7 @@ export const globalUniforms = {
  * Mirrored exactly in TS by {@link terrainY} so props sit on the ground.
  * Sines (not hashed noise) keep the CPU and GPU results identical.
  */
-const TERRAIN_GLSL = /* glsl */ `
+export const TERRAIN_GLSL = /* glsl */ `
 uniform float uWater;
 uniform float uWall;
 float ridgeH(float x, float zs) {
@@ -98,103 +105,39 @@ float fbm(vec2 p) {
 }
 `;
 
-// ---------------------------------------------------------------------------
-// Surface material: MeshStandardMaterial (physically based, shadowed, fogged,
-// lit by the sun, the sky hemisphere and sky reflections) with two hooks:
-// a Fresnel edge light (uEdge) and a hit flash that blooms to white (uFlash).
-// ---------------------------------------------------------------------------
+/** Uniforms every creature and character material shares (see Sculpts.ts). */
 export interface SurfaceUniforms {
+  /** Hit flash, 0..1. */
   uFlash: { value: number };
+  /** Fresnel edge-light colour and strength. */
   uEdge: { value: THREE.Color };
   uRim: { value: number };
 }
-export type SurfaceMaterial = THREE.MeshStandardMaterial & { uniforms: SurfaceUniforms };
 
-export interface SurfaceOptions {
-  color: THREE.ColorRepresentation;
-  /** Fresnel edge-light colour (defaults to a warm sky tint). */
-  rim?: THREE.ColorRepresentation;
-  /** Edge-light strength. */
-  rimStrength?: number;
-  roughness?: number;
-  metalness?: number;
-  /** 0..1: how much the base colour glows on its own (HDR, feeds bloom). */
-  emissive?: number;
-  opacity?: number;
-  vertexColors?: boolean;
-  flatShading?: boolean;
-}
-
-export function createSurfaceMaterial(o: SurfaceOptions): SurfaceMaterial {
-  const opacity = o.opacity ?? 1;
-  const glow = o.emissive ?? 0;
-  const mat = new THREE.MeshStandardMaterial({
-    color: o.color,
-    roughness: o.roughness ?? 0.55,
-    metalness: o.metalness ?? 0.1,
-    emissive: glow > 0 ? new THREE.Color(o.color) : new THREE.Color(0x000000),
-    emissiveIntensity: glow * 4,
-    vertexColors: o.vertexColors ?? false,
-    flatShading: o.flatShading ?? false,
-    transparent: opacity < 1,
-    opacity,
-  }) as SurfaceMaterial;
-  const uniforms: SurfaceUniforms = {
-    uFlash: { value: 0 },
-    uEdge: { value: new THREE.Color(o.rim ?? 0xffd2a8) },
-    uRim: { value: o.rimStrength ?? 0.35 },
-  };
-  mat.uniforms = uniforms;
-  mat.onBeforeCompile = (sh) => {
-    Object.assign(sh.uniforms, uniforms);
-    sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', '#include <common>\nuniform float uFlash;\nuniform vec3 uEdge;\nuniform float uRim;')
-      .replace(
-        '#include <opaque_fragment>',
-        `{
-          float fres = pow(1.0 - saturate(dot(normal, normalize(vViewPosition))), 3.0);
-          outgoingLight += uEdge * fres * uRim;
-          outgoingLight = mix(outgoingLight, vec3(3.0, 2.9, 2.7), saturate(uFlash) * 0.75);
-        }
-        #include <opaque_fragment>`,
-      );
-  };
-  return mat;
-}
-
-/**
- * Instanced material for swarm creatures. A per-vertex `aTint` attribute picks
- * the part: 0 = hide (material colour, set per biome), 1 = markings (instance
- * colour), 2 = glowing eyes (instance colour, HDR). When the instance colour
- * is driven to white (hit flash) the hide flashes too.
- */
-export function createInstancedHullMaterial(hull: THREE.ColorRepresentation, roughness = 0.62, metalness = 0.05): THREE.MeshStandardMaterial {
-  const mat = new THREE.MeshStandardMaterial({ color: hull, roughness, metalness });
-  mat.onBeforeCompile = (sh) => {
-    sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', '#include <common>\nattribute float aTint;\nvarying float vTint;')
-      .replace('#include <color_vertex>', '#include <color_vertex>\nvTint = aTint;');
-    sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', '#include <common>\nvarying float vTint;')
-      .replace(
-        '#include <color_fragment>',
-        `float flashK = smoothstep(0.55, 0.95, min(vColor.r, min(vColor.g, vColor.b)));
-        diffuseColor.rgb = mix(diffuseColor.rgb, vColor, step(0.5, vTint));
-        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(1.0), flashK);`,
-      )
-      .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\ntotalEmissiveRadiance += vColor * 4.0 * step(1.5, vTint) + flashK * 1.5;');
-  };
-  return mat;
+/** Aerial haze that warms and brightens toward the sun, for every lit material in the scene. */
+export function installAtmosphere(): void {
+  THREE.ShaderChunk.fog_fragment = /* glsl */ `
+#ifdef USE_FOG
+  float fogFactor = smoothstep(fogNear, fogFar, vFogDepth);
+  fogFactor *= 0.92 + 0.08 * fogFactor;
+  vec3 hazeCol = fogColor;
+  #if defined(STANDARD) && NUM_DIR_LIGHTS > 0
+    float toSun = saturate(dot(-normalize(vViewPosition), directionalLights[0].direction));
+    hazeCol += directionalLights[0].color * (pow(toSun, 8.0) * 0.1 + pow(toSun, 48.0) * 0.12);
+  #endif
+  gl_FragColor.rgb = mix(gl_FragColor.rgb, hazeCol, fogFactor);
+#endif`;
 }
 
 // ---------------------------------------------------------------------------
-// Terrain: a scrolling canyon floor. MeshStandardMaterial with the vertex
-// stage displaced by the height field (smooth analytic normals, planetary
-// curvature) and the albedo built procedurally: sand flats, banded rock on
-// slopes, wind ripples and scrub patches that give the speed cue.
+// Terrain and sea. MeshStandardMaterial with the vertex stage displaced by the
+// height field (smooth analytic normals, planetary curvature, a rolling swell
+// at sea). Land blends two photographed surfaces, tinted per biome: the flats
+// (sampled at two scales so it never visibly tiles) and triplanar rock on the
+// slopes, both with their own normal and roughness detail.
 // ---------------------------------------------------------------------------
 export function createGroundMaterial(): THREE.MeshStandardMaterial {
-  const mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.95, metalness: 0, envMapIntensity: 0.35 });
+  const mat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1, metalness: 0, envMapIntensity: 0.75 });
   const g = globalUniforms;
   const u = {
     uCurve: { value: 0.0012 },
@@ -208,23 +151,42 @@ export function createGroundMaterial(): THREE.MeshStandardMaterial {
     uLava: g.uLava,
     uWaterDeep: g.uWaterDeep,
     uWaterShallow: g.uWaterShallow,
+    uFlatC: g.uFlatC,
+    uFlatN: g.uFlatN,
+    uRockC: g.uRockC,
+    uRockN: g.uRockN,
+    uHue: g.uHue,
+    uSunDir: g.uSunDir,
+    uSunColor: g.uSunColor,
   };
   mat.onBeforeCompile = (sh) => {
     Object.assign(sh.uniforms, u);
     sh.vertexShader = sh.vertexShader
       .replace(
         '#include <common>',
-        `#include <common>\nuniform float uCurve;\nuniform float uScroll;\nvarying vec4 vGround;\nvarying float vRawH;\n${TERRAIN_GLSL}`,
+        `#include <common>\nuniform float uCurve;\nuniform float uScroll;\nuniform float uTime;\nvarying vec4 vGround;\nvarying float vRawH;\nvarying float vCrest;\n${TERRAIN_GLSL}
+        float swell(vec2 p) {
+          return sin(p.y * 0.21 + p.x * 0.05 + uTime * 1.1) * 0.22 + sin(p.x * 0.17 - p.y * 0.11 + uTime * 0.8) * 0.16 + sin(p.y * 0.43 - p.x * 0.29 - uTime * 1.6) * 0.09;
+        }`,
       )
       .replace(
         '#include <beginnormal_vertex>',
         `vec3 gW = (modelMatrix * vec4(position, 1.0)).xyz;
         float gZs = gW.z - uScroll;
-        float gH = terrainH(gW.x, gZs);
         vRawH = rawH(gW.x, gZs);
+        float gH = terrainH(gW.x, gZs);
         float ge = 0.6;
         float ghx = (terrainH(gW.x + ge, gZs) - terrainH(gW.x - ge, gZs)) / (2.0 * ge);
         float ghz = (terrainH(gW.x, gZs + ge) - terrainH(gW.x, gZs - ge)) / (2.0 * ge);
+        vCrest = 0.0;
+        if (uWater > 0.5) {
+          float open = smoothstep(0.0, -0.9, vRawH);
+          vec2 sp = vec2(gW.x, gZs);
+          vCrest = swell(sp) * open;
+          gH += vCrest;
+          ghx += (swell(sp + vec2(ge, 0.0)) - swell(sp - vec2(ge, 0.0))) / (2.0 * ge) * open;
+          ghz += (swell(sp + vec2(0.0, ge)) - swell(sp - vec2(0.0, ge))) / (2.0 * ge) * open;
+        }
         float gD = max(0.0, -gW.z - 30.0);
         ghz += 2.0 * gD * uCurve;
         vec3 objectNormal = normalize(vec3(-ghx, 1.0, -ghz));
@@ -235,14 +197,33 @@ export function createGroundMaterial(): THREE.MeshStandardMaterial {
       .replace(
         '#include <common>',
         `#include <common>
-        uniform vec3 uGroundA;
-        uniform vec3 uGroundB;
-        uniform vec3 uWaterDeep;
-        uniform vec3 uWaterShallow;
-        uniform float uWater, uChecker, uLava, uTime;
+        uniform vec3 uGroundA, uGroundB, uWaterDeep, uWaterShallow, uSunDir, uSunColor;
+        uniform float uWater, uChecker, uLava, uTime, uHue;
+        uniform sampler2D uFlatC, uFlatN, uRockC, uRockN;
         varying vec4 vGround;
         varying float vRawH;
-        ${NOISE_GLSL}`,
+        varying float vCrest;
+        ${NOISE_GLSL}
+        // A scan recoloured to the biome: its own mean divided out, some hue kept.
+        vec3 tintScan(sampler2D t, vec3 c, vec3 tint) {
+          vec3 m = max(textureLod(t, vec2(0.5), 12.0).rgb, vec3(0.02));
+          float lum = dot(c, vec3(0.3, 0.59, 0.11)) / dot(m, vec3(0.3, 0.59, 0.11));
+          return tint * mix(vec3(lum), c / m, uHue);
+        }
+        vec2 oct(vec4 t) { return t.xy * 2.0 - 1.0; }
+        // Wave slope: directional ripples broken up by drifting noise.
+        vec2 waves(vec2 p) {
+          vec2 w = vec2(0.0);
+          float a = 0.5, f = 0.9;
+          vec2 d = vec2(0.35, 1.0);
+          for (int i = 0; i < 5; i++) {
+            d = mat2(0.76, 0.65, -0.65, 0.76) * d;
+            float ph = dot(p, d) * f + uTime * (1.0 + 0.5 * float(i)) + vnoise(p * f * 0.4 + float(i) * 7.0) * 5.0;
+            w += d * cos(ph) * a;
+            a *= 0.62; f *= 1.75;
+          }
+          return w;
+        }`,
       )
       .replace(
         'vec4 diffuseColor = vec4( diffuse, opacity );',
@@ -251,78 +232,110 @@ export function createGroundMaterial(): THREE.MeshStandardMaterial {
         float slope = vGround.w;
         float n1 = fbm(gp * 0.035);
         float n2 = vnoise(gp * 0.45);
-        float rockK = smoothstep(0.1, 0.38, slope + (n1 - 0.5) * 0.18);
-        vec3 sand = uGroundA * (0.82 + 0.32 * n1) * (0.94 + 0.08 * n2);
-        // Wind ripples across the rail and darker drift lines along it.
-        float ripple = sin(gp.y * 1.6 + n1 * 9.0 + gp.x * 0.15);
-        sand *= 0.95 + 0.05 * ripple;
-        // Scrub patches: scattered dark tufts, the main sense of speed.
-        vec2 cellId = floor(gp / 3.2);
-        float hsh = nhash(cellId);
-        vec2 off = fract(gp / 3.2) - 0.5 - (vec2(nhash(cellId + 3.1), nhash(cellId + 7.7)) - 0.5) * 0.55;
-        float tuft = step(0.72, hsh) * smoothstep(0.2, 0.07, length(off * vec2(1.0, 1.4)));
-        sand = mix(sand, uGroundA * vec3(0.42, 0.44, 0.3), tuft * 0.75 * (1.0 - uChecker));
-        // Paved plain: a weathered checkerboard of flagstones.
+        float n3 = vnoise(gp * 0.12 + 40.0);
+        float gDist = length(vViewPosition);
+        float rockK = smoothstep(0.1, 0.32, slope + (n1 - 0.5) * 0.22);
+        vec3 pertW = vec3(0.0);
+        float gRough = 0.95;
+        // --- Flats: two rotated scales of the same scan, mixed by drifting noise.
+        vec2 uvA = gp / 5.5, uvB = mat2(0.8, 0.6, -0.6, 0.8) * gp / 13.0;
+        float mixK = smoothstep(0.35, 0.65, n3);
+        vec3 flatC = mix(texture2D(uFlatC, uvA).rgb, texture2D(uFlatC, uvB).rgb, mixK);
+        vec4 fnA = texture2D(uFlatN, uvA), fnB = texture2D(uFlatN, uvB);
+        vec2 fn = mix(oct(fnA), oct(fnB) * mat2(0.8, 0.6, -0.6, 0.8), mixK);
+        vec3 land = tintScan(uFlatC, flatC, uGroundA) * (0.72 + 0.5 * n1) * (0.92 + 0.16 * n2);
+        pertW = vec3(fn.x, 0.0, -fn.y) * 0.9;
+        gRough = max(mix(fnA.b, fnB.b, mixK), 0.62);
+        // The ancient plain: great flagstones, alternately pale and worn dark.
         if (uChecker > 0.0) {
           vec2 tile = gp / 4.0;
-          float chk = mod(floor(tile.x) + floor(tile.y), 2.0);
-          vec2 ft = abs(fract(tile) - 0.5);
-          float grout = smoothstep(0.47, 0.5, max(ft.x, ft.y));
-          vec3 paved = mix(uGroundA * 1.18, uGroundA * 0.72, chk) * (0.9 + 0.2 * n2);
-          paved = mix(paved, uGroundA * 0.45, grout);
-          float wear = smoothstep(0.35, 0.6, n1) * smoothstep(12.0, 6.0, abs(gp.x) * (0.7 + n1));
-          sand = mix(sand, paved, uChecker * max(wear, smoothstep(14.0, 4.0, abs(gp.x))));
+          vec2 tid = floor(tile);
+          float chk = mod(tid.x + tid.y, 2.0);
+          vec2 ft = fract(tile) - 0.5;
+          float edge = max(abs(ft.x), abs(ft.y));
+          float grout = smoothstep(0.465, 0.49, edge + (n2 - 0.5) * 0.02);
+          float tone = nhash(tid);
+          vec3 stone = tintScan(uFlatC, texture2D(uFlatC, gp / 9.0 + tone).rgb, uGroundA) * (0.86 + 0.28 * tone);
+          stone *= mix(1.22, 0.5, chk);
+          stone = mix(stone, uGroundA * vec3(0.22, 0.24, 0.15), grout);
+          float wear = smoothstep(17.0, 9.0, abs(gp.x) + n1 * 9.0) * smoothstep(0.985, 0.93, nhash(tid + 3.3));
+          land = mix(land, stone, uChecker * wear);
+          vec2 bev = smoothstep(vec2(0.43), vec2(0.49), abs(ft)) * sign(ft);
+          pertW = mix(pertW, vec3(bev.x, 0.0, bev.y) * 0.9 + pertW * 0.35 + vec3(tone - 0.5, 0.0, nhash(tid + 9.0) - 0.5) * 0.06, uChecker * wear);
+          gRough = mix(gRough, 0.42 + 0.3 * n2 + grout * 0.4, uChecker * wear);
         }
-        // Sedimentary bands on exposed rock.
-        float band = sin(gh * 2.1 + n1 * 3.0) * 0.5 + 0.5;
-        vec3 rock = uGroundB * (0.78 + 0.3 * band) * (0.9 + 0.2 * n2);
-        rock = mix(rock, uGroundB * 1.25, smoothstep(0.6, 0.95, band) * 0.4);
-        vec3 land = mix(sand, rock, rockK);
+        // --- Rock on the slopes, projected from the sides and above.
+        if (rockK > 0.01) {
+          vec3 gn = normalize(vNormal);
+          vec3 wn = abs(inverseTransformDirection(gn, viewMatrix));
+          wn = pow(wn, vec3(3.0)); wn /= wn.x + wn.y + wn.z;
+          vec2 ux = vec2(vGround.z, gh) / 11.0, uy = gp / 11.0, uz = vec2(gp.x, gh) / 11.0;
+          vec3 rc = texture2D(uRockC, ux).rgb * wn.x + texture2D(uRockC, uy).rgb * wn.y + texture2D(uRockC, uz).rgb * wn.z;
+          vec4 rx = texture2D(uRockN, ux), ry = texture2D(uRockN, uy), rz = texture2D(uRockN, uz);
+          vec3 rock = tintScan(uRockC, rc, uGroundB) * (0.7 + 0.55 * n1);
+          // Beds of slightly different stone, and streaks washed down the face.
+          float bed = vnoise(vec2(gh * 0.9 + n1 * 4.0, 3.0));
+          rock *= 0.82 + 0.4 * bed;
+          rock *= 0.85 + 0.25 * vnoise(vec2((gp.x + gp.y) * 0.9, gh * 0.12));
+          vec3 rp = vec3(0.0, oct(rx).y, oct(rx).x) * wn.x + vec3(oct(ry).x, 0.0, -oct(ry).y) * wn.y + vec3(oct(rz).x, oct(rz).y, 0.0) * wn.z;
+          land = mix(land, rock, rockK);
+          pertW = mix(pertW, rp * 1.25, rockK);
+          gRough = mix(gRough, rx.b * wn.x + ry.b * wn.y + rz.b * wn.z, rockK);
+        }
         // Lava seams between cooled basalt plates.
         float gLava = 0.0;
         if (uLava > 0.0) {
-          float seam = abs(vnoise(gp * 0.22) - 0.5) + abs(vnoise(gp * 0.5 + 9.0) - 0.5) * 0.4;
-          gLava = smoothstep(0.07, 0.0, seam) * uLava * (0.7 + 0.3 * sin(uTime * 2.0 + gp.y * 0.3));
-          land = mix(land, vec3(0.05, 0.02, 0.01), gLava);
+          vec2 lp = gp + (vec2(vnoise(gp * 0.7), vnoise(gp * 0.7 + 30.0)) - 0.5) * 1.6;
+          float seam = abs(vnoise(lp * 0.16) - 0.5) + abs(vnoise(lp * 0.41 + 9.0) - 0.5) * 0.35;
+          float flow = 0.65 + 0.35 * sin(uTime * 1.4 + vnoise(gp * 0.5 - vec2(0.0, uTime * 0.3)) * 9.0);
+          float hot = smoothstep(0.05, 0.0, seam);
+          gLava = hot * flow * uLava;
+          land = mix(land, vec3(0.02, 0.012, 0.01), smoothstep(0.13, 0.03, seam) * uLava);
+          pertW += vec3(dFdx(seam), 0.0, dFdy(seam)) * smoothstep(0.16, 0.05, seam) * 3.0;
         }
-        // Sea: deep water, shallows over the island shelves and surf on the shore.
+        // --- Sea: clear shallows over the island shelves, surf, streaks of foam.
         float gWaterK = 0.0;
+        vec3 gScatter = vec3(0.0);
+        vec2 gWave = vec2(0.0);
         if (uWater > 0.5) {
-          gWaterK = smoothstep(0.05, -0.15, vRawH);
-          vec3 water = mix(uWaterShallow, uWaterDeep, smoothstep(-0.3, -2.6, vRawH));
-          float surf = smoothstep(-0.9, -0.05, vRawH) * (0.55 + 0.45 * sin(uTime * 2.5 + vnoise(gp * 0.8) * 8.0));
-          float caps = smoothstep(0.78, 0.9, fbm(gp * 0.25 + vec2(uTime * 0.05, 0.0)));
-          water = mix(water, vec3(0.92, 0.95, 0.95), max(surf * 0.85, caps * 0.35));
-          // Wet sand at the waterline, grass on the island tops.
-          land = mix(land, uGroundA * 0.7, smoothstep(1.2, 0.2, vRawH));
-          land = mix(land, vec3(0.2, 0.36, 0.12) * (0.8 + 0.4 * n2), smoothstep(3.0, 5.0, vRawH) * (1.0 - rockK * 0.7));
+          gWaterK = smoothstep(0.05, -0.12, vRawH);
+          float shelf = smoothstep(-0.2, -2.7, vRawH);
+          vec3 water = mix(uWaterShallow, uWaterDeep, shelf);
+          gWave = waves(gp) * smoothstep(150.0, 12.0, gDist);
+          // Foam: lacy cells carried on the crests, and surf rolling up the beach.
+          float lace = 1.0 - smoothstep(0.0, 0.16, abs(vnoise(gp * 0.8 + gWave * 0.35 + uTime * 0.12) - 0.5));
+          lace *= 1.0 - smoothstep(0.0, 0.3, abs(vnoise(gp * 1.9 - uTime * 0.2) - 0.5));
+          float crest = smoothstep(0.12, 0.42, vCrest + (n2 - 0.5) * 0.35) * lace;
+          float roll = sin(vRawH * 5.0 + uTime * 1.6 + n2 * 3.0) * 0.5 + 0.5;
+          float surf = smoothstep(-1.15, -0.05, vRawH) * mix(lace, 1.0, smoothstep(-0.35, 0.0, vRawH)) * (0.35 + 0.65 * roll);
+          float foam = clamp(crest * 0.75 + surf, 0.0, 1.0);
+          water = mix(water, vec3(0.86, 0.92, 0.92), foam);
+          gScatter = mix(uWaterShallow, uWaterDeep, shelf * 0.8) * (0.16 + 0.55 * smoothstep(-0.15, 0.45, vCrest)) * (1.0 - foam) * gWaterK;
+          land = mix(land, land * vec3(0.5, 0.46, 0.42), smoothstep(1.0, 0.1, vRawH));
+          vec3 turf = vec3(0.13, 0.2, 0.05) * (0.7 + 0.7 * n2);
+          land = mix(land, turf * (0.6 + 0.8 * dot(flatC, vec3(0.33)) / 0.3), smoothstep(1.8, 3.4, vRawH + n1 * 1.5) * (1.0 - rockK));
+          gRough = mix(gRough, 0.3, smoothstep(0.9, 0.1, vRawH));
           land = mix(land, water, gWaterK);
+          gRough = mix(gRough, mix(0.09, 0.7, foam), gWaterK);
+          pertW *= 1.0 - gWaterK;
         }
         vec4 diffuseColor = vec4(land, opacity);`,
       )
-      .replace(
-        '#include <roughnessmap_fragment>',
-        `#include <roughnessmap_fragment>
-        roughnessFactor = mix(roughnessFactor, 0.07, gWaterK);`,
-      )
+      .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = clamp(gRough, 0.05, 1.0);')
       .replace(
         '#include <normal_fragment_maps>',
         `#include <normal_fragment_maps>
-        if (gWaterK > 0.0) {
-          // Two drifting octaves of wave slope, built in world space.
-          vec2 wp = gp * 0.9 + vec2(uTime * 0.35, uTime * 0.15);
-          float e = 0.15;
-          float w0 = vnoise(wp) + 0.5 * vnoise(wp * 2.3 - vec2(uTime * 0.4, 0.0));
-          float wx = vnoise(wp + vec2(e, 0.0)) + 0.5 * vnoise((wp + vec2(e, 0.0)) * 2.3 - vec2(uTime * 0.4, 0.0));
-          float wz = vnoise(wp + vec2(0.0, e)) + 0.5 * vnoise((wp + vec2(0.0, e)) * 2.3 - vec2(uTime * 0.4, 0.0));
-          vec3 wn = normalize(vec3(-(wx - w0) / e * 0.16, 1.0, -(wz - w0) / e * 0.16));
-          normal = normalize(mix(normal, normalize((viewMatrix * vec4(wn, 0.0)).xyz), gWaterK));
+        {
+          float detail = smoothstep(130.0, 20.0, gDist);
+          vec3 p = pertW * detail;
+          p -= vec3(gWave.x, 0.0, gWave.y) * 0.2 * gWaterK;
+          normal = normalize(normal + (viewMatrix * vec4(p, 0.0)).xyz);
         }`,
       )
       .replace(
         '#include <emissivemap_fragment>',
         `#include <emissivemap_fragment>
-        totalEmissiveRadiance += vec3(4.0, 1.1, 0.25) * gLava;`,
+        totalEmissiveRadiance += mix(vec3(2.2, 0.28, 0.03), vec3(6.0, 2.6, 0.6), gLava) * gLava + gScatter * uSunColor * 0.6;`,
       );
   };
   return mat;
@@ -384,20 +397,30 @@ export function createSkyMaterial(): THREE.ShaderMaterial {
         vec3 sd = normalize(uSunDir);
         float s = max(dot(d, sd), 0.0);
         col += uSunColor * (pow(s, 4.0) * 0.14 + pow(s, 40.0) * 0.45 + pow(s, 400.0) * 1.2) * uSunGlow;
-        col = mix(col, uSunColor * 3.5, smoothstep(1.0 - uSunSize, 1.0 - uSunSize * 0.6, s));
+        float disc = smoothstep(1.0 - uSunSize, 1.0 - uSunSize * 0.55, s) * step(1e-6, uSunSize);
 
+        float cover = 0.0;
         if (uClouds > 0.0 && h > 0.0) {
-          vec2 cp = d.xz / (h + 0.06) * 0.55 + vec2(uTime * 0.004, -uScroll * 0.0011);
-          float c = fbm(cp);
-          float cov = 1.0 - uClouds;
-          float dens = smoothstep(cov, cov + 0.22, c);
-          vec2 sdir = normalize(sd.xz + 1e-4);
-          float c2 = fbm(cp + vec2(sdir.x, -sdir.y) * 0.09);
-          float lit = clamp((c - c2) * 5.0 + 0.55, 0.0, 1.0);
-          vec3 cc = mix(uCloudShade, uCloudLit, lit);
-          cc += uSunColor * pow(s, 8.0) * 1.2 * (1.0 - dens * 0.6) * uSunGlow;
-          col = mix(col, cc, dens * smoothstep(0.0, 0.1, h));
+          // Domain-warped cumulus on a flat deck, lit by marching a little toward the sun.
+          vec2 cp = d.xz / (h + 0.075) * 0.85 + vec2(uTime * 0.004, -uScroll * 0.0011);
+          vec2 warp = vec2(vnoise(cp * 1.7 + 3.0), vnoise(cp * 1.7 + 17.0)) - 0.5;
+          vec2 q = cp + warp * 0.3;
+          float puff = 1.0 - abs(vnoise(q * 4.0) * 2.0 - 1.0);
+          float c = fbm(q) * 0.78 + puff * 0.12 + (1.0 - abs(vnoise(q * 9.0 + 5.0) * 2.0 - 1.0)) * 0.08;
+          float cov = 1.0 - uClouds * 0.92;
+          float dens = smoothstep(cov, cov + 0.2, c);
+          vec2 sdir = normalize(sd.xz + 1e-4) * vec2(1.0, 1.0);
+          float occ = 0.0;
+          for (int i = 1; i <= 3; i++) occ += smoothstep(cov, cov + 0.3, fbm(q + sdir * 0.11 * float(i)));
+          float lit = exp(-occ * 0.75);
+          float body = smoothstep(cov + 0.05, cov + 0.4, c);
+          vec3 cc = mix(uCloudShade, uCloudLit, clamp(lit * 1.25 - body * 0.35 + 0.1, 0.0, 1.0));
+          // Silver lining: thin edges near the sun blaze.
+          cc += uSunColor * (pow(s, 10.0) * 0.9 + pow(s, 90.0) * 1.6) * (1.0 - body) * uSunGlow;
+          cover = dens * smoothstep(0.0, 0.12, h);
+          col = mix(col, cc, cover);
         }
+        col = mix(col, uSunColor * (1.6 + 5.4 * min(uSunGlow, 1.0)), disc * (1.0 - cover * 0.94));
 
         // Two ridgelines; the far one sinks further into the haze.
         float r1 = (0.01 + pow(fbm(vec2(az * 2.6, 1.3)), 1.6) * 0.11) * uRidge;

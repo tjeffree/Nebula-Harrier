@@ -438,6 +438,10 @@ export class ParticleSystem {
 
   /** Fireball flipbook + shockwave ring + sparks + lingering dark smoke. */
   explosion(x: number, y: number, z: number, scale: number, r = 1, g = 0.82, b = 0.25): void {
+    if (this.starry) {
+      this.starburst(x, y, z, scale);
+      return;
+    }
     this.emit(x, y, z, 0, 0, 0, 0.6, 3.4 * scale, 6.5 * scale, 1, 1, 1, ATLAS.EXPLOSION_START, 0, 1);
     this.emit(x, y, z, 0, 0, 0, 0.35, 1 * scale, 9 * scale, r, g, b, ATLAS.RING, 0);
     const n = Math.min(36, Math.round(8 + scale * 7));
@@ -452,6 +456,26 @@ export class ParticleSystem {
       const ox = (Math.random() - 0.5) * 2.5 * scale;
       const g = 0.32 + Math.random() * 0.1;
       this.emit(x + ox, y + (Math.random() - 0.3) * scale, z, ox * 0.8, 2 + Math.random() * 2, 3, 1.3 + Math.random() * 0.7, 1.5 * scale, 4.6 * scale, g, g * 0.95, g * 0.9, ATLAS.PUFF, 1.2);
+    }
+  }
+
+  /** Story mode: beasts pop into coloured stars and soft puffs instead of fire. */
+  starry = false;
+
+  private starburst(x: number, y: number, z: number, scale: number): void {
+    this.emit(x, y, z, 0, 0, 0, 0.45, 1 * scale, 7 * scale, 1.6, 1.4, 0.8, ATLAS.RING, 0);
+    const hues = [[1.8, 0.7, 1.1], [1.9, 1.5, 0.5], [0.6, 1.6, 1.8], [0.9, 1.8, 0.8], [1.3, 0.9, 1.9]];
+    const n = Math.min(60, Math.round(16 + scale * 14));
+    for (let k = 0; k < n; k++) {
+      const u = Math.random() * 2 - 1;
+      const a = Math.random() * Math.PI * 2;
+      const q = Math.sqrt(1 - u * u);
+      const s = 13 * Math.sqrt(scale) * (0.35 + Math.random() * 0.65);
+      const c = hues[k % hues.length];
+      this.emit(x, y, z, q * Math.cos(a) * s, q * Math.sin(a) * s + 3, u * s, 0.7 + Math.random() * 0.6, 1.5, 0.2, c[0], c[1], c[2], ATLAS.SPARK, 2.2);
+    }
+    for (let k = 0; k < 4 * scale; k++) {
+      this.emit(x + (Math.random() - 0.5) * 2 * scale, y + (Math.random() - 0.5) * 2 * scale, z, 0, 2, 3, 0.8, 1.2 * scale, 3 * scale, 1, 0.93, 0.97, ATLAS.PUFF, 1.2);
     }
   }
 

@@ -1,0 +1,39 @@
+<!doctype html>
+<!-- Dev-only model viewer: /tools/viewer.html?m=heroine,mammoth&yaw=30&zoom=1&mark=e8742c&base=ffffff -->
+<title>Model viewer</title>
+<style>html,body{margin:0;height:100%;overflow:hidden;background:#889}#game{position:fixed;inset:0}</style>
+<div id="game"></div>
+<script type="module">
+import * as THREE from 'three';
+import { loadSculpts, skinnedSculpt, staticSculpt, createSculptMaterial, sculptNames } from '/src/procgen/Sculpts.ts';
+import { createSky } from '/src/procgen/ModelFactory.ts';
+const q = new URLSearchParams(location.search);
+await loadSculpts();
+const names = (q.get('m') ?? sculptNames().join(',')).split(',');
+const r = new THREE.WebGLRenderer({ antialias: true });
+r.toneMapping = THREE.ACESFilmicToneMapping;
+r.setSize(innerWidth, innerHeight);
+document.querySelector('#game').append(r.domElement);
+r.setScissorTest(true);
+const env = new THREE.PMREMGenerator(r);
+const skyScene = new THREE.Scene(); skyScene.add(createSky());
+const envTex = env.fromScene(skyScene, 0.02).texture;
+const cols = Math.ceil(Math.sqrt(names.length * innerWidth / innerHeight * 0.8)), rows = Math.ceil(names.length / cols);
+const W = innerWidth / cols, H = innerHeight / rows;
+const yaw = (Number(q.get('yaw') ?? 30) * Math.PI) / 180, pitch = (Number(q.get('pitch') ?? 12) * Math.PI) / 180;
+names.forEach((n, i) => {
+  const s = new THREE.Scene();
+  s.background = new THREE.Color(0x9aa3ad); s.environment = envTex;
+  const sun = new THREE.DirectionalLight(0xffe2bd, 3.2); sun.position.set(3, 4, 2.5); s.add(sun);
+  const back = new THREE.DirectionalLight(0x9fc4ff, 1.2); back.position.set(-3, 2, -4); s.add(back, new THREE.HemisphereLight(0xa7bad6, 0x6a5038, 0.8));
+  const mat = createSculptMaterial({ mark: '#' + (q.get('mark') ?? 'e8742c'), base: '#' + (q.get('base') ?? 'ffffff'), doubleSided: true, detailScale: Number(q.get('ds') ?? 1.4), detailDepth: Number(q.get('dd') ?? 0.02), stone: Number(q.get('st') ?? 0) });
+  let o; try { o = skinnedSculpt(n, mat).root; } catch { o = staticSculpt(n, mat); }
+  s.add(o);
+  const box = new THREE.Box3().setFromObject(o), c = box.getCenter(new THREE.Vector3()), R = box.getSize(new THREE.Vector3()).length() / 2;
+  if (q.has('ty')) c.y = Number(q.get('ty')); if (q.has('tz')) c.z = Number(q.get('tz'));
+  const cam = new THREE.PerspectiveCamera(30, W / H, 0.01, 500), d = (R / Math.sin(Math.PI / 12)) / Number(q.get('zoom') ?? 1.15);
+  cam.position.set(c.x + Math.sin(yaw) * Math.cos(pitch) * d, c.y + Math.sin(pitch) * d, c.z + Math.cos(yaw) * Math.cos(pitch) * d); cam.lookAt(c);
+  const x = (i % cols) * W, y = innerHeight - (Math.floor(i / cols) + 1) * H;
+  r.setViewport(x, y, W, H); r.setScissor(x, y, W, H); r.render(s, cam);
+});
+</script>

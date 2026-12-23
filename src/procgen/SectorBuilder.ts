@@ -1,4 +1,6 @@
+import type { CoverLayer } from './GroundCover';
 import type { GradeSettings } from './Shaders';
+import type { SurfaceName } from './Textures';
 
 /** Deterministic PRNG (mulberry32). */
 export function mulberry32(seed: number): () => number {
@@ -52,10 +54,34 @@ export interface ModifierEffects {
   volatile: boolean;
   swarmBonus: number;
   fogMul: number;
+  /** Story mode: gentle beasts, and defeats burst into stars. */
+  story: boolean;
 }
 
-export function resolveModifiers(mods: readonly ModifierId[]): ModifierEffects {
-  const e: ModifierEffects = { hpMul: 1, bulletSpeedMul: 1, fireRateMul: 1, volatile: false, swarmBonus: 0, fogMul: 1 };
+/** Story-mode tuning, gathered in one place. */
+export const STORY = {
+  /** Seconds per sector before its apex beast. */
+  duration: 60,
+  railMul: 0.8,
+  hpMul: 0.6,
+  bossHpMul: 0.3,
+  bulletSpeedMul: 0.6,
+  fireRateMul: 0.4,
+  /** How far difficulty climbs per sector, relative to a normal run. */
+  sectorScale: 0.3,
+  /** Share of chronocores earned. */
+  rewardMul: 0.25,
+} as const;
+
+export function resolveModifiers(mods: readonly ModifierId[], story = false): ModifierEffects {
+  const e: ModifierEffects = { hpMul: 1, bulletSpeedMul: 1, fireRateMul: 1, volatile: false, swarmBonus: 0, fogMul: 1, story };
+  if (story) {
+    // Elite modifiers never apply: every route is a calm one.
+    e.hpMul = STORY.hpMul;
+    e.bulletSpeedMul = STORY.bulletSpeedMul;
+    e.fireRateMul = STORY.fireRateMul;
+    return e;
+  }
   for (const m of mods) {
     if (m === 'ARMORED') e.hpMul *= 1.5;
     if (m === 'VOLATILE') e.volatile = true;
@@ -192,16 +218,16 @@ export const PALETTES: SectorPalette[] = [
     a: 0x2fb4c8,
     b: 0xffb35a,
     skyTop: 0x2a2f55,
-    horizon: 0xe0704a,
-    haze: 0xc46a52,
+    horizon: 0xe8865a,
+    haze: 0xc08474,
     sun: 0xff9a5a,
     sunDir: [-0.38, 0.045, -1],
     sunSize: 0.0012,
     sunGlow: 1.3,
     sunIntensity: 3.0,
-    hemiSky: 0x7a6aa8,
-    hemiGround: 0x5a3428,
-    hemiIntensity: 0.8,
+    hemiSky: 0x8a86c4,
+    hemiGround: 0x5a4038,
+    hemiIntensity: 1.15,
     clouds: 0.45,
     cloudLit: 0xffa47a,
     cloudShade: 0x5a4a6e,
@@ -224,7 +250,7 @@ export const PALETTES: SectorPalette[] = [
     sun: 0xbcd4ff,
     sunDir: [0.3, 0.22, -1],
     sunSize: 0.0006,
-    sunGlow: 0.6,
+    sunGlow: 0.22,
     sunIntensity: 1.5,
     hemiSky: 0x5a6a9a,
     hemiGround: 0x2a2c34,
@@ -238,7 +264,7 @@ export const PALETTES: SectorPalette[] = [
     exposure: 1.25,
     fogNear: 40,
     fogFar: 215,
-    bloom: 0.55,
+    bloom: 0.42,
     grade: { lift: [0.02, 0.025, 0.05], gain: [0.98, 1.0, 1.05], shadowTint: [0, 0.005, 0.03], highTint: [0.01, 0.01, 0.02], saturation: 0.95, contrast: 1.06 },
   },
 ];
@@ -249,7 +275,9 @@ export const PALETTES: SectorPalette[] = [
 // through a branching choice of island biomes to the volcanic caldera.
 // ---------------------------------------------------------------------------
 export type BiomeId = 'ocean' | 'jungle' | 'mushroom' | 'ruins' | 'canyon' | 'caldera';
-export type PropKind = 'spire' | 'stack' | 'palm' | 'shroom' | 'column' | 'moai' | 'basalt';
+export type PropKind =
+  | 'spire' | 'stack' | 'boulder' | 'arch' | 'palm' | 'fern' | 'broadleaf'
+  | 'shroom' | 'column' | 'portal' | 'moai' | 'basalt' | 'deadtree' | 'crystal';
 export type BossKind = 'leviathan' | 'wyvern' | 'crawler' | 'stonehead' | 'serpent' | 'firedrake';
 
 export interface Biome {
@@ -260,18 +288,30 @@ export interface Biome {
   groundA: number;
   /** Exposed rock on slopes and rock-type props. */
   groundB: number;
-  /** Per-instance tints for prop details (canopies, caps, moss). */
+  /** Per-instance tints for coloured details (mushroom caps, topknots, crystals). */
   foliage: number[];
+  /** Tints for growing things: fronds, ferns, moss, creepers. */
+  plants: number[];
   water: number;
   wall: number;
   checker: number;
   lava: number;
   /** Horizon ridgeline height. */
   ridge: number;
-  /** Relative spawn weights of the scenery. */
+  /** Photographed surfaces for the flats and the exposed rock, and how much of their own hue shows. */
+  surfaces: { flat: SurfaceName; rock: SurfaceName; hue: number };
+  /** Big scenery flanking the lane, by weight. */
   props: Partial<Record<PropKind, number>>;
-  /** Share of scenery placed in the flight lane as obstacles. */
-  laneProps: number;
+  /** Low growth and debris that fills the ground between, by weight, and how thickly. */
+  understory: Partial<Record<PropKind, number>>;
+  understoryDensity: number;
+  /** What stands in the flight lane as an obstacle, by weight. */
+  obstacles: Partial<Record<PropKind, number>>;
+  /** Set pieces: what gates the lane, and what lines an avenue. */
+  gate: PropKind;
+  avenue: PropKind;
+  /** Instanced ground cover layers (grass, pebbles, spore buttons). */
+  cover: CoverLayer[];
   /** Relative spawn weights of the wildlife. */
   roster: Partial<Record<BeastKind, number>>;
   /** Hide and markings of the wildlife. */
@@ -286,16 +326,26 @@ export const BIOMES: Record<BiomeId, Biome> = {
     id: 'ocean',
     name: 'Open Sea',
     blurb: 'Sea stacks and skerries on the approach to the island.',
-    groundA: 0xc9b48a,
-    groundB: 0x6e6660,
+    groundA: 0xd8c298,
+    groundB: 0x84786c,
     foliage: [0x5c7a3a, 0x6f8a44, 0x4a6a34],
+    plants: [0x5c7a3a, 0x6f8a44, 0x4a6a34],
     water: 1,
     wall: 0,
     checker: 0,
     lava: 0,
     ridge: 0.3,
-    props: { stack: 1 },
-    laneProps: 0.3,
+    surfaces: { flat: 'sand', rock: 'crag', hue: 0.5 },
+    props: { stack: 1, boulder: 0.25 },
+    understory: { boulder: 1 },
+    understoryDensity: 0.25,
+    obstacles: { stack: 1 },
+    gate: 'arch',
+    avenue: 'stack',
+    cover: [
+      { kind: 'reed', colorA: 0x6f7f34, colorB: 0x9a9a4e, density: 0.8, size: 1.1 },
+      { kind: 'pebble', colorA: 0x8a8074, colorB: 0x5e5850, density: 0.35, size: 1.4 },
+    ],
     roster: { flock: 1, leaper: 1.1, stalk: 0.7, serpent: 0.55 },
     hide: 0x3c5a66,
     marking: 0xe8d6a0,
@@ -306,16 +356,27 @@ export const BIOMES: Record<BiomeId, Biome> = {
     id: 'jungle',
     name: 'Verdant Shore',
     blurb: 'Palm groves along the island coast.',
-    groundA: 0x6a8a3c,
-    groundB: 0x8a7458,
+    groundA: 0x6c8438,
+    groundB: 0x8c8064,
     foliage: [0x3f7a2a, 0x5a8f30, 0x2f6a2c],
+    plants: [0x4a8a2c, 0x6a9c34, 0x36742e, 0x7fa83a],
     water: 0,
     wall: 0.45,
     checker: 0,
     lava: 0,
     ridge: 0.8,
-    props: { palm: 1, spire: 0.15 },
-    laneProps: 0.22,
+    surfaces: { flat: 'grass', rock: 'mossrock', hue: 0.55 },
+    props: { palm: 1, boulder: 0.2, spire: 0.12 },
+    understory: { fern: 1, broadleaf: 0.8, boulder: 0.12 },
+    understoryDensity: 1,
+    obstacles: { palm: 1, spire: 0.2 },
+    gate: 'arch',
+    avenue: 'palm',
+    cover: [
+      { kind: 'grass', colorA: 0x4c7a22, colorB: 0x86a438, density: 0.95, size: 1.25, clear: 1.2 },
+      { kind: 'flower', colorA: 0x4a7a28, colorB: 0x6a9a34, density: 0.28, size: 1.3, clear: 2 },
+      { kind: 'pebble', colorA: 0x8a8070, colorB: 0x6a6458, density: 0.1, size: 1.1 },
+    ],
     roster: { flock: 1, stalk: 0.8, serpent: 0.6, mammoth: 0.4 },
     hide: 0x4a5a2a,
     marking: 0xd8b03a,
@@ -326,16 +387,27 @@ export const BIOMES: Record<BiomeId, Biome> = {
     id: 'mushroom',
     name: 'Sporewood',
     blurb: 'A forest of towering mushrooms.',
-    groundA: 0x7a6a8a,
-    groundB: 0x6a5a6a,
+    groundA: 0x6a5c78,
+    groundB: 0x74667c,
     foliage: [0xd8463a, 0xe08a3a, 0xb04a8a, 0x8a5ad8],
+    plants: [0x3a8078, 0x5a5a9a, 0x7a4a90],
     water: 0,
     wall: 0.35,
     checker: 0,
     lava: 0,
     ridge: 0.7,
-    props: { shroom: 1 },
-    laneProps: 0.25,
+    surfaces: { flat: 'moss', rock: 'mossrock', hue: 0.35 },
+    props: { shroom: 1, crystal: 0.18 },
+    understory: { fern: 0.8, crystal: 0.22, broadleaf: 0.4 },
+    understoryDensity: 0.7,
+    obstacles: { shroom: 1 },
+    gate: 'arch',
+    avenue: 'shroom',
+    cover: [
+      { kind: 'grass', colorA: 0x54486a, colorB: 0x3e7a72, density: 0.8, size: 1.1, clear: 1.2 },
+      { kind: 'button', colorA: 0x2aa894, colorB: 0x8a4ac8, density: 0.12, size: 0.95, glow: 0.9 },
+      { kind: 'reed', colorA: 0x7a5a90, colorB: 0x4a8a80, density: 0.3, size: 1.1, clear: 3 },
+    ],
     roster: { flock: 1.2, stalk: 1, serpent: 0.5, mammoth: 0.35 },
     hide: 0x5a3a5a,
     marking: 0x7ad8c0,
@@ -346,16 +418,26 @@ export const BIOMES: Record<BiomeId, Biome> = {
     id: 'ruins',
     name: 'Colonnade',
     blurb: 'Columns and stone heads on an ancient paved plain.',
-    groundA: 0xb8a888,
-    groundB: 0x9a8a72,
+    groundA: 0xc0b090,
+    groundB: 0xa8967a,
     foliage: [0x8a2f24, 0x9a3a2a, 0x7a2a20],
+    plants: [0x6a7a34, 0x84863e, 0x56682c],
     water: 0,
     wall: 0.3,
     checker: 1,
     lava: 0,
     ridge: 0.6,
-    props: { column: 1, moai: 0.35 },
-    laneProps: 0.25,
+    surfaces: { flat: 'dry', rock: 'crag', hue: 0.4 },
+    props: { column: 1, moai: 0.4, boulder: 0.15 },
+    understory: { boulder: 1, broadleaf: 0.7 },
+    understoryDensity: 0.4,
+    obstacles: { column: 1, moai: 0.25 },
+    gate: 'portal',
+    avenue: 'column',
+    cover: [
+      { kind: 'grass', colorA: 0x8a8248, colorB: 0x6a7a34, density: 0.5, size: 1.0, clear: 7 },
+      { kind: 'pebble', colorA: 0xc8bca0, colorB: 0xa0947c, density: 0.12, size: 0.95 },
+    ],
     roster: { flock: 1, stalk: 0.7, serpent: 0.6, mammoth: 0.5 },
     hide: 0x6a5a4a,
     marking: 0x3ab0d8,
@@ -366,16 +448,26 @@ export const BIOMES: Record<BiomeId, Biome> = {
     id: 'canyon',
     name: 'Sunscorch Canyon',
     blurb: 'Eroded spires in a deep red gorge.',
-    groundA: 0x8a7148,
-    groundB: 0xa7835a,
+    groundA: 0xb08656,
+    groundB: 0xb8764a,
     foliage: [0x8d6a52, 0x7a5c46, 0x9c7a5c],
+    plants: [0x8a7a3e, 0x6e6a38, 0xa08a4a],
     water: 0,
     wall: 1,
     checker: 0,
     lava: 0,
     ridge: 1,
-    props: { spire: 1 },
-    laneProps: 0.22,
+    surfaces: { flat: 'sand', rock: 'strata', hue: 0.6 },
+    props: { spire: 1, deadtree: 0.25, boulder: 0.4 },
+    understory: { boulder: 1, deadtree: 0.12 },
+    understoryDensity: 0.45,
+    obstacles: { spire: 1 },
+    gate: 'arch',
+    avenue: 'spire',
+    cover: [
+      { kind: 'reed', colorA: 0xa8904e, colorB: 0x7a7040, density: 0.45, size: 0.95, clear: 1.5 },
+      { kind: 'pebble', colorA: 0xc89468, colorB: 0x9a6c48, density: 0.16, size: 1.0 },
+    ],
     roster: { flock: 1, stalk: 0.8, serpent: 0.7, mammoth: 0.6 },
     hide: 0x6a4a34,
     marking: 0xe8742c,
@@ -386,18 +478,28 @@ export const BIOMES: Record<BiomeId, Biome> = {
     id: 'caldera',
     name: 'The Caldera',
     blurb: 'Basalt and lava at the island’s burning heart.',
-    groundA: 0x3a3430,
-    groundB: 0x2e2a28,
+    groundA: 0x443c38,
+    groundB: 0x4a4240,
     foliage: [0x7a3a1a, 0x8a4a1a, 0x5a2a14],
+    plants: [0x3a3028, 0x4a3426, 0x2c2622],
     water: 0,
     wall: 1.15,
     checker: 0,
     lava: 1,
     ridge: 1.3,
-    props: { basalt: 1, spire: 0.3 },
-    laneProps: 0.25,
+    surfaces: { flat: 'ash', rock: 'basalt', hue: 0.35 },
+    props: { basalt: 1, deadtree: 0.3, boulder: 0.3 },
+    understory: { boulder: 1, deadtree: 0.2 },
+    understoryDensity: 0.45,
+    obstacles: { basalt: 1 },
+    gate: 'arch',
+    avenue: 'basalt',
+    cover: [
+      { kind: 'pebble', colorA: 0x5a504c, colorB: 0x423a38, density: 0.2, size: 1.2 },
+      { kind: 'button', colorA: 0xff6a1a, colorB: 0xff3a10, density: 0.05, size: 0.7, glow: 3 },
+    ],
     roster: { flock: 1, stalk: 0.9, serpent: 0.8, mammoth: 0.7 },
-    hide: 0x2a2220,
+    hide: 0x4a3a36,
     marking: 0xff7a2a,
     boss: { kind: 'firedrake', name: 'THE ASHEN FIREDRAKE' },
     titles: ['The Caldera', 'Ember Throne', 'Obsidian Lace', 'Hollow Sun'],
@@ -477,16 +579,63 @@ export interface Spawner {
   spawnStalk(rng: () => number): void;
   spawnSerpent(rng: () => number): void;
   spawnMammoth(rng: () => number): void;
-  spawnProp(x: number, scale: number, rng: () => number): void;
+  spawnProp(kind: PropKind, x: number, scale: number, hue: number): void;
+  /** A shard of the pickup trail; `last` closes a trail of `n`. */
+  spawnShard(x: number, y: number, trail: number, n: number): void;
   /** Sum of the costs of all live enemies. */
   aliveCost(): number;
 }
 
+/** Weighted choice from a table. */
+export function weighted<K extends string>(table: Partial<Record<K, number>>, r: number): K {
+  const e = Object.entries(table) as [K, number][];
+  let t = r * e.reduce((a, o) => a + o[1], 0);
+  for (const [k, w] of e) if ((t -= w) <= 0) return k;
+  return e[e.length - 1][0];
+}
+
+/**
+ * A stretch of the course. Each has its own scenery rhythm, share of the
+ * wave budget (`threat`) and look, so a sector reads as a sequence of places
+ * rather than one long scatter.
+ */
+type BeatKind = 'open' | 'gates' | 'slalom' | 'avenue' | 'thicket' | 'ambush' | 'breather';
+interface Beat {
+  kind: BeatKind;
+  /** Rail distance at which it starts and ends. */
+  from: number;
+  to: number;
+  threat: number;
+}
+const BEATS: Record<BeatKind, { len: number; threat: number }> = {
+  open: { len: 420, threat: 1 },
+  gates: { len: 460, threat: 0.55 },
+  slalom: { len: 420, threat: 0.65 },
+  avenue: { len: 440, threat: 1.05 },
+  thicket: { len: 460, threat: 0.7 },
+  ambush: { len: 420, threat: 1.6 },
+  breather: { len: 200, threat: 0.15 },
+};
+/** Clear space either side of the guaranteed flight line. */
+const PATH_CLEAR = 3.1;
+
 export class WaveDirector {
   private budget = 0;
   private cycleTimer = 1.2;
-  private propTimer = 1;
   private rng: () => number;
+  /** Separate stream for scenery, so the course is identical however the fight goes. */
+  private readonly course: () => number;
+  private readonly beats: Beat[] = [];
+  private readonly phase: [number, number, number];
+  private dist = 0;
+  private nextFlank = 0;
+  private nextUnder = 0;
+  private nextLane = 60;
+  private nextShard = 90;
+  private laneSide = 1;
+  private trail = 0;
+  private trailLeft = 0;
+  private trailLen = 0;
   /** Current D(t,S) — exposed for HUD/debug. */
   current = 0;
 
@@ -498,21 +647,132 @@ export class WaveDirector {
     seed: number,
   ) {
     this.rng = mulberry32(seed);
+    this.course = mulberry32(seed ^ 0x5bd1e995);
+    const c = this.course;
+    this.phase = [c() * 6.28, c() * 6.28, c() * 6.28];
+    // Course grammar: ease in, then alternate skill beats and fights, never
+    // repeating a beat, with a breather after each pair.
+    let at = 0;
+    const add = (kind: BeatKind) => {
+      const b = BEATS[kind];
+      const len = b.len * (0.85 + 0.3 * c());
+      this.beats.push({ kind, from: at, to: at + len, threat: b.threat });
+      at += len;
+    };
+    add('open');
+    const skill: BeatKind[] = ['gates', 'slalom', 'thicket'];
+    const fight: BeatKind[] = ['avenue', 'ambush', 'open'];
+    let si = Math.floor(c() * 3);
+    let fi = Math.floor(c() * 3);
+    while (at < 12000) {
+      add(skill[si]);
+      add(fight[fi]);
+      add('breather');
+      si = (si + 1 + Math.floor(c() * 2)) % 3;
+      fi = (fi + 1 + Math.floor(c() * 2)) % 3;
+    }
   }
 
   static readonly CYCLE = 2.0;
 
-  update(dt: number, t: number, spawner: Spawner, spawning: boolean): void {
-    const D = difficulty(t, this.sector, this.omega);
-    this.current = D;
+  /** The flight line the course is built around: always passable. */
+  pathX(d: number): number {
+    const p = this.phase;
+    return 4.4 * Math.sin(d * 0.0125 + p[0]) + 2.2 * Math.sin(d * 0.029 + p[1]);
+  }
+  pathY(d: number): number {
+    return 3.1 + 1.9 * Math.sin(d * 0.017 + this.phase[2]);
+  }
 
-    this.propTimer -= dt;
-    if (this.propTimer <= 0) {
-      this.propTimer = 0.28 + this.rng() * 0.6;
-      // Mostly flanking scenery; occasionally an obstacle in the flight lane.
-      const x = this.rng() < this.biome.laneProps ? (this.rng() - 0.5) * 16 : (this.rng() < 0.5 ? -1 : 1) * (11 + this.rng() * 16);
-      spawner.spawnProp(x, 0.7 + this.rng() * 0.8, this.rng);
+  private beatAt(d: number): Beat {
+    for (const b of this.beats) if (d < b.to) return b;
+    return this.beats[this.beats.length - 1];
+  }
+
+  /** Lays the course. Everything spawns at the horizon as the rail reaches its mark. */
+  private build(spawner: Spawner): void {
+    const c = this.course;
+    const b = this.biome;
+    const d = this.dist;
+    const beat = this.beatAt(d);
+    const flank = (x: number, big = 1) => spawner.spawnProp(weighted(b.props, c()), x, (0.85 + c() * 0.75) * big, c());
+
+    if (d >= this.nextFlank) {
+      if (beat.kind === 'avenue') {
+        // Colonnade: matched pairs at an even beat.
+        this.nextFlank = d + 21;
+        const s = 1.12;
+        spawner.spawnProp(b.avenue, -11.5, s, 0.31);
+        spawner.spawnProp(b.avenue, 11.5, s, 0.31);
+        if (c() < 0.5) flank((c() < 0.5 ? -1 : 1) * (19 + c() * 14), 1.2);
+      } else {
+        const dense = beat.kind === 'thicket' ? 0.45 : beat.kind === 'breather' ? 1.5 : 1;
+        this.nextFlank = d + (6 + c() * 13) * dense;
+        const side = c() < 0.5 ? -1 : 1;
+        // Bigger specimens stand further out, framing the lane.
+        const out = c();
+        flank(side * (12 + out * 22), 0.85 + out * 0.6);
+      }
     }
+    if (b.understoryDensity > 0 && d >= this.nextUnder) {
+      this.nextUnder = d + (2.2 + c() * 3.4) / b.understoryDensity;
+      const x = (c() < 0.5 ? -1 : 1) * (4 + c() * c() * 20 + c() * 3);
+      const kind = weighted(b.understory, c());
+      // Solid debris stays off the flight line; soft growth may go anywhere.
+      const soft = kind === 'fern' || kind === 'broadleaf';
+      if (soft || Math.abs(x) > 10.5) spawner.spawnProp(kind, x, 0.8 + c() * 0.9, c());
+    }
+
+    if (d >= this.nextLane) {
+      const px = this.pathX(d);
+      const obstacle = (x: number, s: number) => {
+        if (Math.abs(x - px) >= PATH_CLEAR + s * 0.9 && Math.abs(x) < 10.5) spawner.spawnProp(weighted(b.obstacles, c()), x, s, c());
+      };
+      switch (beat.kind) {
+        case 'gates':
+          this.nextLane = d + 105 + c() * 35;
+          // The opening swallows the whole flight line, so steering to the shards is always safe.
+          spawner.spawnProp(b.gate, Math.max(-3.2, Math.min(3.2, px * 0.6)), 1, 0.5);
+          break;
+        case 'slalom':
+          this.nextLane = d + 40 + c() * 12;
+          this.laneSide = px > 0 ? -1 : 1;
+          obstacle(px + this.laneSide * (4.4 + c() * 1.2), 0.95 + c() * 0.25);
+          obstacle(px - this.laneSide * (5.4 + c() * 2), 0.95 + c() * 0.25);
+          break;
+        case 'thicket':
+          this.nextLane = d + 17 + c() * 14;
+          obstacle((c() - 0.5) * 20, 0.75 + c() * 0.5);
+          break;
+        case 'avenue':
+        case 'breather':
+          this.nextLane = d + 60;
+          break;
+        default:
+          this.nextLane = d + 42 + c() * 45;
+          obstacle((c() - 0.5) * 18, 0.8 + c() * 0.45);
+      }
+    }
+
+    // Shard trails trace the flight line, densest through the set pieces.
+    if (d >= this.nextShard) {
+      if (this.trailLeft <= 0) {
+        this.trail++;
+        this.trailLen = this.trailLeft = 7 + Math.floor(c() * 5);
+      }
+      spawner.spawnShard(this.pathX(d), this.pathY(d), this.trail, this.trailLen);
+      this.trailLeft--;
+      const skillBeat = beat.kind === 'gates' || beat.kind === 'slalom' || beat.kind === 'breather';
+      this.nextShard = d + (this.trailLeft > 0 ? 9 : skillBeat ? 50 : 130 + c() * 90);
+    }
+  }
+
+  update(dt: number, t: number, spawner: Spawner, spawning: boolean, rail: number, course = true): void {
+    const sector = this.effects.story ? 1 + (this.sector - 1) * STORY.sectorScale : this.sector;
+    const D = difficulty(t, sector, this.effects.story ? 0 : this.omega);
+    this.current = D;
+    this.dist += rail * dt;
+    if (course) this.build(spawner);
 
     if (!spawning) return;
     this.cycleTimer -= dt;
@@ -520,8 +780,11 @@ export class WaveDirector {
     this.cycleTimer += WaveDirector.CYCLE;
 
     // Accrue points; carry half of any unspent remainder to the next cycle.
-    this.budget = Math.min(this.budget * 0.5 + D * 1.5, D * 3);
-    const cap = 4 + D * 2.4;
+    // Beasts arrive about as fast as the scenery, so pressure follows the beat
+    // the player is about to enter; skill sections stay readable.
+    const threat = this.beatAt(this.dist).threat;
+    this.budget = Math.min(this.budget * 0.5 + D * 1.5 * threat, D * 3);
+    const cap = (4 + D * 2.4) * Math.max(0.5, threat);
     let guard = 6;
     while (guard-- > 0 && this.budget >= 1 && spawner.aliveCost() < cap) {
       const kind = this.pick(t);

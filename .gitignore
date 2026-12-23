@@ -1,3 +1,5 @@
 node_modules/
 dist/
 public/sprites/
+public/models/
+public/textures/detail.webp

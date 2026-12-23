@@ -280,6 +280,37 @@ export class SoundSynth {
     o.stop(t + 0.31);
   }
 
+  /** Crystal chime that climbs a pentatonic scale as a shard trail is followed. */
+  shard(streak: number): void {
+    if (!this.live) return;
+    const scale = [0, 2, 4, 7, 9];
+    const n = Math.min(streak - 1, 11);
+    const f = 660 * Math.pow(2, (scale[n % 5] + 12 * Math.floor(n / 5)) / 12);
+    this.tone(f, 0.22, 0.09);
+    this.tone(f * 2.76, 0.1, 0.03);
+  }
+
+  /** Air rushing past as an obstacle is threaded. */
+  nearMiss(): void {
+    if (!this.live) return;
+    this.tone(420, 0.16, 0.05, 160);
+  }
+
+  private tone(freq: number, dur: number, vol: number, to = freq): void {
+    const t = this.now;
+    const o = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    o.type = 'sine';
+    o.frequency.setValueAtTime(freq, t);
+    if (to !== freq) o.frequency.exponentialRampToValueAtTime(to, t + dur);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(vol, t + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g).connect(this.sfxBus);
+    o.start(t);
+    o.stop(t + dur + 0.02);
+  }
+
   /** UI blip; `up` selects an ascending vs. neutral contour. */
   click(up = false): void {
     if (!this.live) return;

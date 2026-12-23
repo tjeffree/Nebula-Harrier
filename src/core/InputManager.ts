@@ -4,6 +4,19 @@ const DEADZONE = 0.18;
 const STICK_RADIUS = 60;
 const DOUBLE_TAP_MS = 300;
 const DASH_ARM_MS = 260;
+/** A press made a moment too early still counts once the action is ready. */
+const BUFFER_MS = 160;
+
+/** Player-tunable control options (persisted in the profile). */
+export interface ControlOptions {
+  /** Analog stick sensitivity, 0.7..1.4. */
+  sensitivity: number;
+  invertY: boolean;
+  autoFire: boolean;
+  rumble: boolean;
+  /** Steer toward the mouse pointer. */
+  mouseSteer: boolean;
+}
 
 /**
  * Standard Gamepad API button indices. The four face buttons are named by
@@ -41,6 +54,16 @@ export class InputManager {
   readonly isTouch: boolean;
   /** Called on every fresh gamepad button press (used to unlock audio). */
   onPadButton: (() => void) | null = null;
+  options: ControlOptions = { sensitivity: 1, invertY: false, autoFire: false, rumble: true, mouseSteer: false };
+  /** Mouse position in [-1,1] (+y up), once it has moved over the game. */
+  readonly pointer = { x: 0, y: 0, active: false };
+  /** True while keys, stick or pad are steering this frame. */
+  steering = false;
+
+  private secondaryAt = 0;
+  private meleeAt = 0;
+  private dashAt = 0;
+  private pad: Gamepad | null = null;
 
   private keys = new Set<string>();
   private mouseFire = false;
@@ -95,6 +118,12 @@ export class InputManager {
         e.preventDefault();
         this.meleeQueued = true;
       }
+    });
+    surface.addEventListener('mousemove', (e) => {
+      const r = surface.getBoundingClientRect();
+      this.pointer.x = ((e.clientX - r.left) / r.width) * 2 - 1;
+      this.pointer.y = 1 - ((e.clientY - r.top) / r.height) * 2;
+      this.pointer.active = true;
     });
     window.addEventListener('mouseup', (e) => {
       if (e.button === 0) this.mouseFire = false;
@@ -315,12 +344,11 @@ export class InputManager {
     let padFire = false;
 
     // Touch stick.
+    const invert = this.options.invertY ? -1 : 1;
     if (this.stickId !== null) {
-      const m = Math.hypot(this.stickVec.x, this.stickVec.y);
-      if (m > DEADZONE) {
-        mx += this.stickVec.x;
-        my += this.stickVec.y;
-      }
+      const v = this.curve(this.stickVec.x, this.stickVec.y);
+      mx += v.x;
+      my += v.y * invert;
     }
     if (this.dashArmedUntil > 0) {
       const now = performance.now();
@@ -343,10 +371,10 @@ export class InputManager {
       const ax = pad.axes[0] ?? 0;
       const ay = pad.axes[1] ?? 0;
       const am = Math.hypot(ax, ay);
-      if (am > DEADZONE) {
-        mx += ax;
-        my -= ay;
-      }
+      const v = this.curve(ax, -ay);
+      mx += v.x;
+      my += v.y * invert;
+      this.pad = pad;
       const b = (i: number) => !!pad.buttons[i]?.pressed;
       const edge = (i: number) => b(i) && !this.padPrev[i];
       if (pad.buttons.some((_, i) => edge(i))) {
@@ -386,6 +414,7 @@ export class InputManager {
       this.padPrev = pad.buttons.map((x) => x.pressed);
       break;
     }
+    if (!connected) this.pad = null;
     if (connected !== this.padConnected) {
       this.padConnected = connected;
       // Menus show the gamepad legend only while a pad is connected.
@@ -400,27 +429,63 @@ export class InputManager {
     }
     this.moveX = mx;
     this.moveY = my;
+    this.steering = len > 0.02;
     if (len > 0.3) this.lastDir = { x: mx / Math.max(len, 1e-6), y: my / Math.max(len, 1e-6) };
     this.padFire = padFire;
-    this.fire = this.keys.has('Space') || this.mouseFire || this.touchFire || this.padFire;
+    this.fire = this.keys.has('Space') || this.mouseFire || this.touchFire || this.padFire || (this.options.autoFire && !this.menuMode);
   }
 
-  consumeDash(): { x: number; y: number } | null {
+  /** Radial dead zone, then a gentle curve: fine control near centre, full speed at the rim. */
+  private curve(x: number, y: number): { x: number; y: number } {
+    const m = Math.hypot(x, y);
+    if (m <= DEADZONE) return { x: 0, y: 0 };
+    const t = Math.min(1, ((m - DEADZONE) / (0.94 - DEADZONE)) * this.options.sensitivity);
+    const k = Math.pow(t, 1.35) / m;
+    return { x: x * k, y: y * k };
+  }
+
+  /** Vibrates the pad (or the phone). Strength 0..1. */
+  rumble(strength: number, ms: number): void {
+    if (!this.options.rumble) return;
+    if (this.padActive && this.pad) {
+      void this.pad.vibrationActuator
+        ?.playEffect('dual-rumble', { duration: ms, strongMagnitude: Math.min(1, strength), weakMagnitude: Math.min(1, strength * 0.7) })
+        .catch(() => {});
+    } else if (this.isTouch && strength > 0.35) navigator.vibrate?.(Math.min(60, ms * 0.4));
+  }
+
+  /** `ready` = the action could happen now; a press waits briefly until it can. */
+  consumeDash(ready: boolean): { x: number; y: number } | null {
+    const now = performance.now();
+    if (this.dashQueued && !this.dashAt) this.dashAt = now;
     const d = this.dashQueued;
-    this.dashQueued = null;
-    return d;
+    if (!d) return null;
+    if (ready || now - this.dashAt > BUFFER_MS) {
+      this.dashQueued = null;
+      this.dashAt = 0;
+    }
+    return ready ? d : null;
   }
 
-  consumeSecondary(): boolean {
-    const s = this.secondaryQueued;
+  /** 'fire' when a buffered press can act, 'deny' when it ran out waiting. */
+  consumeSecondary(ready: boolean): 'fire' | 'deny' | null {
+    if (!this.secondaryQueued) return null;
+    const now = performance.now();
+    if (!this.secondaryAt) this.secondaryAt = now;
+    if (!ready && now - this.secondaryAt <= BUFFER_MS) return null;
     this.secondaryQueued = false;
-    return s;
+    this.secondaryAt = 0;
+    return ready ? 'fire' : 'deny';
   }
 
-  consumeMelee(): boolean {
-    const m = this.meleeQueued;
+  consumeMelee(ready: boolean): boolean {
+    if (!this.meleeQueued) return false;
+    const now = performance.now();
+    if (!this.meleeAt) this.meleeAt = now;
+    if (!ready && now - this.meleeAt <= BUFFER_MS) return false;
     this.meleeQueued = false;
-    return m;
+    this.meleeAt = 0;
+    return ready;
   }
 
   consumePause(): boolean {
@@ -440,6 +505,7 @@ export class InputManager {
   /** Drops any input latched while a menu was open so it doesn't leak into play. */
   flush(): void {
     this.dashQueued = null;
+    this.dashAt = this.secondaryAt = this.meleeAt = 0;
     this.secondaryQueued = false;
     this.meleeQueued = false;
     this.pauseQueued = false;

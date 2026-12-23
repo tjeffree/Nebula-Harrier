@@ -5,7 +5,8 @@ import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPa
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { CopyShader } from 'three/examples/jsm/shaders/CopyShader.js';
-import { GRADE_SHADER, globalUniforms, type GradeSettings } from '../procgen/Shaders';
+import { GRADE_SHADER, globalUniforms, installAtmosphere, type GradeSettings } from '../procgen/Shaders';
+import { SunShafts } from './SunShafts';
 
 export const CAMERA_POS = new THREE.Vector3(0, 3.5, 9.0);
 export const CAMERA_TARGET = new THREE.Vector3(0, 1.5, -60.0);
@@ -35,6 +36,9 @@ export class Engine {
   private readonly composer: EffectComposer;
   private readonly scenePass: MsaaRenderPass;
   private readonly bloom: UnrealBloomPass;
+  private readonly shafts: SunShafts;
+  /** Told whenever adaptive quality changes, 0..1. */
+  onQuality: (q: number) => void = () => {};
   private readonly pmrem: THREE.PMREMGenerator;
   private envTarget: THREE.WebGLRenderTarget | null = null;
   private readonly container: HTMLElement;
@@ -55,6 +59,7 @@ export class Engine {
 
   constructor(container: HTMLElement) {
     this.container = container;
+    installAtmosphere();
     this.renderer = new THREE.WebGLRenderer({
       antialias: false, // MSAA happens on the HDR scene target instead
       powerPreference: 'high-performance',
@@ -79,7 +84,7 @@ export class Engine {
     this.sun.castShadow = true;
     const coarse = window.matchMedia('(pointer: coarse)').matches;
     this.sun.shadow.mapSize.set(coarse ? 1024 : 2048, coarse ? 1024 : 2048);
-    Object.assign(this.sun.shadow.camera, { left: -24, right: 24, top: 34, bottom: -34, near: 1, far: 200 });
+    Object.assign(this.sun.shadow.camera, { left: -26, right: 26, top: 36, bottom: -36, near: 1, far: 220 });
     this.sun.shadow.bias = -0.0005;
     this.sun.shadow.normalBias = 0.04;
     this.sun.target.position.copy(SHADOW_FOCUS);
@@ -90,6 +95,8 @@ export class Engine {
     this.composer = new EffectComposer(this.renderer, new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType }));
     this.scenePass = new MsaaRenderPass(this.scene, this.camera);
     this.composer.addPass(this.scenePass);
+    this.shafts = new SunShafts(this.camera);
+    this.composer.addPass(this.shafts);
     this.bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), 0.32, 0.55, 0.88);
     this.composer.addPass(this.bloom);
     this.composer.addPass(new OutputPass());
@@ -123,6 +130,18 @@ export class Engine {
     this.bloom.strength = strength;
     this.bloom.radius = radius;
     this.bloom.threshold = threshold;
+  }
+
+  setShafts(k: number): void {
+    this.shafts.strength = k;
+  }
+
+  /** Small field-of-view kick for speed; the horizon stays put. */
+  setFovKick(deg: number): void {
+    const f = FOV + deg;
+    if (Math.abs(this.camera.fov - f) < 0.02) return;
+    this.camera.fov = f;
+    this.updateProjection();
   }
 
   setGrade(g: GradeSettings, exposure: number): void {
@@ -164,6 +183,8 @@ export class Engine {
     const samples = this.quality >= 0.75 ? 4 : 0;
     this.scenePass.setSamples(samples);
     this.bloom.enabled = this.quality >= 0.5;
+    this.shafts.enabled = this.quality >= 0.5;
+    this.onQuality(this.quality);
     this.composer.setPixelRatio(pr);
     this.composer.setSize(w, h);
     (this.post.uniforms.uRes.value as THREE.Vector2).set(w * pr, h * pr);
@@ -176,9 +197,10 @@ export class Engine {
     const cam = this.camera;
     cam.updateProjectionMatrix();
     cam.updateMatrixWorld();
-    const far = new THREE.Vector3(cam.position.x, cam.position.y, cam.position.z - 1e5).project(cam);
-    const shift = HORIZON_NDC_Y - far.y;
-    cam.projectionMatrix.elements[9] -= shift;
+    // Pitch of the rail view below level, independent of shake, roll or menu shots.
+    const pitch = Math.atan2(CAMERA_POS.y - CAMERA_TARGET.y, CAMERA_POS.z - CAMERA_TARGET.z);
+    const horizon = Math.tan(pitch) / Math.tan(THREE.MathUtils.degToRad(cam.fov / 2));
+    cam.projectionMatrix.elements[9] -= HORIZON_NDC_Y - horizon;
     cam.projectionMatrixInverse.copy(cam.projectionMatrix).invert();
   }
 

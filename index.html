@@ -201,11 +201,82 @@
       @keyframes rot { 0%, 30% { transform: rotate(0); } 60%, 100% { transform: rotate(-90deg); } }
       @media (orientation: portrait) and (pointer: coarse) { #rotate { display: flex; } }
 
+      /* ---------- Loading ---------- */
+      #loading { position: fixed; inset: 0; z-index: 70; display: grid; place-content: center; justify-items: center; gap: 22px; text-align: center; padding: 24px;
+        background: radial-gradient(120% 90% at 68% 62%, #e9a866 0%, #a5623f 30%, #4a2c28 62%, #1a140e 100%); transition: opacity 0.8s ease; }
+      #loading.done { opacity: 0; pointer-events: none; }
+      #loading .bar { width: min(320px, 60vw); height: 3px; }
+      #loading-fill { transform: scaleX(0.04); transition: transform 0.35s ease-out; background: var(--amber); }
+      #loading-text { font: 600 13px var(--cond); letter-spacing: 0.24em; text-transform: uppercase; color: var(--ink-dim); }
+      #loading.failed .bar { display: none; }
+      #loading.failed #loading-text { text-transform: none; letter-spacing: 0.04em; font-size: 16px; display: grid; gap: 18px; justify-items: center; color: var(--ink); }
+
+      /* ---------- Modes and settings ---------- */
+      .modes { display: inline-flex; margin: 0 0 14px; border: 1px solid rgba(255, 248, 236, 0.4); background: var(--glass); }
+      .mode { padding: 9px 20px; min-width: 150px; border: 0; background: none; color: var(--ink-dim); cursor: pointer; text-align: left; font-family: var(--cond); }
+      .mode b { display: block; font-size: 17px; font-weight: 600; letter-spacing: 0.1em; text-transform: uppercase; }
+      .mode small { font: 400 12px var(--text); color: inherit; }
+      .mode.sel { background: var(--ink); color: #1a140e; }
+      .mode:hover, .mode:focus-visible { outline: 2px solid var(--amber); outline-offset: -2px; }
+      .opts { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 10px; margin: 16px 0; }
+      .opt { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 11px 16px; text-align: left; cursor: pointer; color: var(--ink); background: var(--glass); border: 1px solid var(--hair); font-family: var(--text); }
+      .opt b { display: block; font: 600 17px var(--cond); letter-spacing: 0.06em; }
+      .opt small { font-size: 12px; color: var(--ink-dim); }
+      .opt em { font: 600 17px var(--cond); color: var(--amber); min-width: 52px; text-align: right; }
+      .opt:hover, .opt:focus { outline: none; border-color: var(--amber); background: var(--glass-hi); }
+      .card.big .name { font-size: 26px; }
+      .card.big .desc { font-size: 16px; }
+      /* Wide screens: the title sits beside the Harrier rather than over her. */
+      @media (min-aspect-ratio: 5/4) {
+        #screens.title { justify-content: flex-start; padding-left: max(5vw, env(safe-area-inset-left)); background: linear-gradient(90deg, rgba(14, 10, 7, 0.8) 0%, rgba(14, 10, 7, 0.5) 38%, transparent 66%); }
+        #screens.title .screen { width: min(620px, 56vw); text-align: left; }
+        #screens.title .logo { text-indent: 0; letter-spacing: 0.7em; }
+        #screens.title .logo span { text-indent: 0; font-size: clamp(56px, 9vw, 124px); }
+        #screens.title .tag { justify-content: flex-start; } #screens.title .tag::before { display: none; }
+        #screens.title .cores { display: table; }
+        #screens.title .cards, #screens.title .row { justify-content: flex-start; }
+        #screens.title .cards { flex-wrap: nowrap; }
+        #screens.title .card { min-width: 0; width: auto; flex: 1; padding: 12px 14px; }
+      }
+      .shards { font-weight: 600; font-size: 17px; font-variant-numeric: tabular-nums; }
+      .shards::before { content: "◆"; color: var(--amber); margin-right: 6px; font-size: 13px; }
+      #hud.low #hp-fill { background: var(--alert); box-shadow: 0 0 10px rgba(255, 90, 61, 0.9); }
+      #hud.low #hp-num { color: var(--alert); animation: pulse 0.6s ease-in-out infinite; }
+      #hud.story #hp-num { color: #ff9ab0; font-size: 24px; }
+      #hud.story .mult { display: none; }
+      #boss .bar { height: 5px; }
+      /* Thirds mark where the beast changes phase. */
+      #boss .bar::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, transparent 33%, #1a140e 33%, #1a140e 33.5%, transparent 33.5%, transparent 66%, #1a140e 66%, #1a140e 66.5%, transparent 66.5%); }
+
       .fps-meter { position: fixed; left: 8px; bottom: 8px; font: 11px ui-monospace, monospace; color: #fff; z-index: 60; background: rgba(0, 0, 0, 0.55); padding: 2px 6px; }
       @media (max-height: 480px) {
         .logo span { font-size: 52px; } .tag { margin: 6px 0 10px; } .card { padding: 11px 13px; } .card .desc { font-size: 12px; }
         .btn { padding: 9px 18px; } .help { display: none; } h3 { margin-bottom: 4px; } .card .glyph { width: 32px; height: 32px; font-size: 18px; }
         .vitals { gap: 6px; } .timer, .score { font-size: 26px; }
+      }
+      /* Menus taller than the screen scroll by touch, and never hide their top edge. */
+      #screens { touch-action: pan-y; align-items: safe center; }
+      /* Phones in landscape: everything the title needs fits without scrolling. */
+      @media (max-height: 480px) {
+        #screens { padding-top: 12px; padding-bottom: 12px; }
+        #screens.title .screen { width: min(520px, 62vw); }
+        #screens.title .logo { font-size: 11px; }
+        #screens.title .logo span { font-size: 50px; margin-top: 0; }
+        #screens.title .tag, #screens.title .card .desc { display: none; }
+        #screens.title .modes { margin: 8px 0 6px; }
+        #screens.title .cores { padding: 3px 0; font-size: 12px; }
+        #screens.title .cards { margin-top: 8px !important; gap: 8px; }
+        #screens.title .card { padding: 6px 10px; }
+        #screens.title .card .name { font-size: 16px; margin: 2px 0; }
+        #screens.title .card .meta { font-size: 11px; letter-spacing: 0.08em; margin-top: 2px; }
+        #screens.title .row { flex-wrap: nowrap; gap: 8px; }
+        #screens.title .btn { min-width: 0; min-height: 44px; flex: 1; padding: 9px 10px; letter-spacing: 0.12em; white-space: nowrap; }
+        .mode { padding: 6px 14px; min-width: 120px; min-height: 44px; }
+        .row { margin: 10px 0; }
+        .opts { grid-template-columns: 1fr 1fr; gap: 6px; margin: 8px 0; }
+        .opt { padding: 6px 12px; min-height: 44px; }
+        .opt small { display: none; }
+        #banner { top: 20%; }
       }
       @media (prefers-reduced-motion: reduce) { #banner.show { animation-duration: 2.6s; animation-timing-function: steps(1); } .screen { animation: none; } }
     </style>
@@ -227,6 +298,7 @@
         <div class="score-read">
           <div class="score" id="hud-score">0</div>
           <div class="mult"><b id="hud-mult">×1.0</b> CHAIN</div>
+          <div class="shards" id="hud-shards" aria-label="Shards">0</div>
           <div class="combo" id="combo"><span class="k"><b id="combo-n">0</b>COMBO</span><div class="bar"><i id="combo-fill"></i></div></div>
         </div>
         <div id="boons"></div>
@@ -241,6 +313,11 @@
       <button id="pause-btn" aria-label="Pause">II</button>
       <div id="screens"></div>
       <div id="rotate"><div class="phone"></div>ROTATE TO LANDSCAPE<span class="sub">or tap to play fullscreen</span></div>
+    </div>
+    <div id="loading">
+      <h1 class="logo">NEBULA<br /><span>HARRIER</span></h1>
+      <div class="bar"><i id="loading-fill"></i></div>
+      <div id="loading-text" role="status">Raising the island</div>
     </div>
     <script type="module" src="/src/main.ts"></script>
   </body>

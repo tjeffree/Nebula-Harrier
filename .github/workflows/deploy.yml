@@ -24,6 +24,12 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      # Sculpted models take a minute or two to bake from cold; reuse them until the sculpts change.
+      - uses: actions/cache@v4
+        with:
+          path: node_modules/.cache/nh-models
+          key: models-${{ hashFiles('tools/bake-models.mjs', 'tools/sculpt/**') }}
+          restore-keys: models-
       - run: npm run build
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
